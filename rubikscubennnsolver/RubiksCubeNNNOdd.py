@@ -17,8 +17,9 @@ moves are rewritten as the matching wide turns on this cube.
        7 and 8 run on every cycle. Phase 9 runs on the last cycle of the orbit.
 
 After the centers are a 5x5x5, ``group_edges`` (on ``RubiksCubeNNNOddEdges``)
-pairs each wing orbit via a fake 5x5x5, inside to outside. ``solve_333`` then
-finishes the cube.
+pairs each wing orbit via a fake 5x5x5, inside to outside. The fake 5x5x5 for
+the last orbit leaves this cube's 3x3x3, so it picks its phase 6 by the 3x3x3
+solve as a top-level 5x5x5 does. ``solve_333`` then finishes the cube.
 """
 
 # standard libraries

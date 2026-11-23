@@ -4,33 +4,45 @@
 A 5x5x5 has 54 centers (nine per face: four t-centers, four x-centers, and a
 fixed middle), 24 wings (the outer edge orbit), 12 midges (the inner edge
 orbit), and 8 corners. Reduction pairs each wing with its midge and solves the
-centers so the remaining puzzle is a 3x3x3. ``RubiksCube555.reduce_333`` runs
-six phases; ``solve_333`` then solves the paired cube.
+centers so the remaining puzzle is a 3x3x3. ``RubiksCube555.reduce_333`` stages
+the centers, orients the edges, pairs them, and solves the centers; ``solve_333``
+then solves the paired cube.
 
-Each IDA phase is guided by prune tables. All six phases use dedicated C solvers
-over dense ranked costs and are searched as a portfolio: many solutions of the
-earlier phase are collected, later phases are solved from those endpoints, and
-the shortest combined path is kept. Phases 4+5+6 do the same.
+Each IDA phase is guided by prune tables. Center staging, EO, and edge pairing
+are dedicated C solvers over dense ranked costs. EO and the later edge phases
+are searched as a portfolio: many solutions of the earlier phase are collected,
+later phases are solved from those endpoints, and the shortest combined path
+is kept. Phases 4+5+6 do the same.
 
-Phase 1 - stage LR centers
-    Put all eight LR t-centers and eight LR x-centers onto the L and R faces
-    (they need not be solved). ``group_centers_phase1_and_2`` takes a portfolio
-    of optimal LR-staging solutions (default 64). Endpoints are grouped by
-    whether orbit-0 wide turns would cause OLL parity, because phase 2 must use
-    a matching even/odd constraint.
+Phase 1 - stage every center
+    Recolor D to U, R to L, and B to F. The joint LR t+x table (46,935 t
+    classes times C(24,8) x placements, 17 GB) is read once per axis, mapping
+    the U and F axes onto LR by symmetry, and the search takes the max. An
+    outer turn spins the centers on that face, and a wide turn carries centers
+    onto the next face. This phase owns orbit-0 OLL: phase 3 has no wide
+    quarter turn left, so a wrong parity here cannot be fixed later.
 
-Phase 2 - stage FB (and UD) centers
-    Stage the FB t-centers and x-centers onto FB, which also puts the
-    remaining centers onto UD. Quarter-turn wide moves that would unstage LR
-    are illegal. Orbit-0 OLL is avoided so the later 3x3x3 solve is not left
-    with that parity. The search keeps the shortest phase-1 plus phase-2 pair.
+    The search first finds one shortest solution. When that is at most
+    ``PHASE1_PORTFOLIO_MAX_MOVES`` (16) moves, it keeps up to
+    ``PHASE1_SOLUTION_COUNT`` (16) shortest solutions. Each distinct ending is scored
+    by the length of its shortest phase 3, then by the best phase-4 lower bound among
+    its even endpoints, and the best ending is applied. Longer phase 1s apply their
+    single solution. Phase 3 then runs on that ending as before.
+
+    The joint table is built by ``make 555-lr-joint`` in rubiks-cube-lookup-tables,
+    not by ``make 555-tables``, and the build needs about 36 GB of RAM. When the
+    table is missing and the machine has that much available, the solve exits 1
+    and names that target. A smaller machine falls back to the old two steps:
+    a portfolio of 64 optimal LR-center stagings (``ida_search_555_phase1``),
+    then FB centers from every distinct endpoint (``ida_search_555_phase2``),
+    keeping the shortest pair. In that path phase 2 owns orbit-0 OLL.
 
 Phase 3 - EO the wings and midges; LR centers to 1-of-432
     Split the 24 wings and 12 midges into high/low groups. Each of the 12
     edges can be in its final orientation or not, but only an even number may
     be flipped, so there are 2048 legal EO permutations. All of them are
-    searched together. The two shortest-solution endpoints with the best
-    phase-4 lower bound continue into phases 4+5+6. LR centers are reduced to
+    searched together. The ``PHASE3_ENDPOINT_CAP`` shortest-solution endpoints
+    with the best phase-4 lower bound continue into phases 4+5+6. LR centers are reduced to
     one of 432 shapes along the way.
 
 Phases 4 and 5 - pair four edges on the x-plane; LR/FB centers to vertical bars
@@ -50,13 +62,19 @@ Phase 6 - pair the last eight edges and solve the centers
     endpoint contributes its phase-6 states. The cheapest phase 3+4+5 prefix
     is kept for each state, and those prefixes are searched one length group
     at a time so the total, not just the phase-6 suffix, is minimized. A later
-    group is capped one move below a tie with the incumbent.
+    group is capped one move below a tie with the incumbent. A top-level 5x5x5,
+    and the fake 5x5x5 that pairs a larger cube's last wing orbit, also count
+    the 3x3x3 solve: the phase-6 solutions within ``PHASE6_EXTRA_MOVES`` of the
+    best total are kept, each distinct 3x3x3 they leave is solved with
+    kociemba, and the lowest phases 3-6 plus 3x3x3 total wins. A fake 5x5x5
+    that pairs an earlier orbit skips that scoring, because later orbits still
+    change the 3x3x3.
 
-Larger cubes that have already reduced to a 5x5x5 reuse the phase-1 and
-phase-2 ranked solvers (``lt_LR_centers_stage``, ``lt_FB_centers_stage``,
-and ``lt_LR_t_centers_stage_ida``) without going through this six-phase
-reduction. Their remaining centers are solved by the 6x6/7x7 daisy searches,
-not by a separate 5x5 center-solve IDA.
+Larger cubes that have already reduced to a 5x5x5 reuse the LR and FB ranked
+solvers (``lt_LR_centers_stage``, ``lt_FB_centers_stage``, and
+``lt_LR_t_centers_stage_ida``) without going through this reduction. Their
+remaining centers are solved by the 6x6/7x7 daisy searches, not by a separate
+5x5 center-solve IDA.
 """
 
 # standard libraries
@@ -65,6 +83,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from math import comb
 
@@ -77,7 +96,92 @@ from rubikscubennnsolver.swaps import swaps_555
 
 logger = logging.getLogger(__name__)
 
-PHASE3_ENDPOINT_CAP = 2
+# Phases 4+5+6 start from this many phase-3 endpoints, best phase-4 lower bound first. On 20 cubes
+# (utils/10k-555-cubes.json) without 3x3x3 scoring, phases 1-6 averaged 55.70 moves with 2 endpoints and
+# 54.70 with 30, for 0.5 s more. 100 or every endpoint saved 0.10 more moves for up to 6 s more.
+PHASE3_ENDPOINT_CAP = 30
+
+# A top-level 5x5x5 keeps every phase-6 solution of each prefix group that is within this many moves of the
+# best phases 3-6 total, solves each distinct 3x3x3 they leave with kociemba, and keeps the candidate with the
+# shortest phases 3-6 plus 3x3x3. 0 keeps only the ties. On the same 20 cubes with 30 endpoints, full solves
+# averaged 74.50 moves with 0 (phases 3-6 took 1.2 s), 73.70 with 1 (3.9 s, at most 14 s), and 73.50 with 2
+# (18 s, at most 98 s). Without 3x3x3 scoring and with 2 endpoints they averaged 76.55.
+PHASE6_EXTRA_MOVES = 1
+
+# Stop solving 3x3x3 states after this many distinct ones.
+PHASE6_SOLUTIONS_TO_EVALUATE = 200
+
+# Joint phase 1 collects this many shortest solutions and keeps the one with the cheapest phase 3.
+# On 20 cubes the best phase 3 over the first N endings averaged 8.40 moves for N=1, 7.90 for 4,
+# 7.55 for 16, and 7.45 for all of them.
+PHASE1_SOLUTION_COUNT = 16
+
+# Collecting PHASE1_SOLUTION_COUNT solutions is only done when the shortest phase 1 is at most this
+# many moves. Above it the enumeration is exponentially costlier (one 17-move cube took 101 s to
+# collect 16 at threshold 17 vs 11 s for one solution), so those cubes keep their single solution.
+PHASE1_PORTFOLIO_MAX_MOVES = 15
+
+
+# rubiks-cube-solver.py --max-ram sets this to try the low-memory paths on a big machine.
+max_ram_bytes = None
+
+
+def available_ram_bytes():
+    """
+    MemAvailable from /proc/meminfo, capped at ``max_ram_bytes`` when that is set.
+
+    None when this OS does not provide MemAvailable and no cap is set.
+    """
+    available = None
+    try:
+        with open("/proc/meminfo") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    available = int(line.split()[1]) * 1024
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    if max_ram_bytes is None:
+        return available
+    return max_ram_bytes if available is None else min(available, max_ram_bytes)
+
+
+def use_joint_centers_stage():
+    """
+    True when phase 1 can stage every center in one search with the joint LR table.
+
+    A machine without the RAM to hold the table always stages LR then FB. A missing table falls
+    back too, unless the machine has enough free RAM to run ``make 555-lr-joint``, in which case
+    the solve stops with that command instead.
+    """
+    available = available_ram_bytes()
+    if available is not None and available < PHASE12_LR_JOINT_RAM_BYTES:
+        logger.warning(
+            "%.1f GB of RAM is available, less than the %.0f GB needed to hold %s; "
+            "staging LR centers, then FB centers",
+            available / 1e9,
+            PHASE12_LR_JOINT_RAM_BYTES / 1e9,
+            PHASE12_LR_JOINT_TABLE_555,
+        )
+        return False
+    if os.path.exists(PHASE12_LR_JOINT_TABLE_555):
+        return True
+    if available is not None and available >= PHASE12_LR_JOINT_BUILD_RAM_BYTES:
+        print(
+            f"{available / 1e9:.0f} GB of RAM is available, enough to build the joint LR center table "
+            f"(about {PHASE12_LR_JOINT_BUILD_RAM_BYTES / 1e9:.0f} GB).",
+            file=sys.stderr,
+        )
+        download_file_if_needed(PHASE12_LR_JOINT_TABLE_555)
+    logger.warning(
+        "%s is missing and this machine has %s of RAM available, less than the %.0f GB needed to build it; "
+        "staging LR centers, then FB centers",
+        PHASE12_LR_JOINT_TABLE_555,
+        "an unknown amount" if available is None else f"{available / 1e9:.1f} GB",
+        PHASE12_LR_JOINT_BUILD_RAM_BYTES / 1e9,
+    )
+    return False
+
 
 # fmt: off
 moves_555 = (
@@ -101,6 +205,11 @@ PHASE1_X_CENTERS_TABLE_555 = (
 )
 PHASE2_T_CENTERS_TABLE_555 = "lookup-tables/lookup-table-5x5x5-step21-FB-t-centers-stage.cost-only.bin"
 PHASE2_X_CENTERS_TABLE_555 = "lookup-tables/lookup-table-5x5x5-step22-FB-x-centers-stage.cost-only.bin"
+PHASE12_LR_JOINT_TABLE_555 = "lookup-tables/lookup-table-5x5x5-step13-LR-t-x-centers-joint.sym-nibble.bin"
+# The solve pulls the whole 17.3 GB joint table into the page cache at startup.
+PHASE12_LR_JOINT_RAM_BYTES = 19 * 10**9
+# `make 555-lr-joint` holds one byte per joint cell (34.5 GB) while it runs.
+PHASE12_LR_JOINT_BUILD_RAM_BYTES = 36 * 10**9
 PHASE3_LR_CENTERS_TABLE_555 = "lookup-tables/lookup-table-5x5x5-step901-LR-center-stage.cost-only.bin"
 PHASE3_EO_OUTER_TABLE_555 = "lookup-tables/lookup-table-5x5x5-step902-EO-outer-orbit.cost-only.bin"
 PHASE3_EO_INNER_TABLE_555 = "lookup-tables/lookup-table-5x5x5-step903-EO-inner-orbit.cost-only.bin"
@@ -806,6 +915,58 @@ class LookupTableIDA555RankedCenters:
             self.parent.rotate(step)
 
 
+class LookupTableIDA555CentersStage(LookupTableIDA555RankedCenters):
+    """
+    Native phase 1 (``ida_search_555_centers_stage``): stage every t-center and x-center.
+
+    D is recolored U, R is recolored L, and B is recolored F, so each orbit is eight
+    F, eight L, and eight U (24!/(8!*8!*8!) = 9,465,511,770 states). Every 5x5 move is
+    legal. Orbit-0 OLL is owned here because phase 3 has no wide quarter turn left.
+
+    The heuristic is the max of the joint LR t+x table's L, U, and F axis lookups. The
+    table is built by ``make 555-lr-joint`` in rubiks-cube-lookup-tables, which needs
+    about 36 GB of RAM, so ``make 555-tables`` does not build it. ``use_joint_centers_stage``
+    picks LR then FB staging on machines that cannot hold or build it.
+
+        lookup-table-5x5x5-step13-LR-t-x-centers-joint.sym-nibble.bin
+    """
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.avoid_oll = 0
+
+    def solutions_via_c(
+        self,
+        min_ida_threshold=None,
+        max_ida_threshold=None,
+        solution_count=1,
+        **_kwargs,
+    ):
+        download_file_if_needed(PHASE12_LR_JOINT_TABLE_555)
+        cmd = [
+            "./ida_search_555_centers_stage",
+            "--kociemba",
+            self.parent.get_kociemba_string(True),
+            "--lr-joint-cost",
+            PHASE12_LR_JOINT_TABLE_555,
+            *self._parity_args(),
+        ]
+        if min_ida_threshold is not None:
+            cmd.extend(("--min-ida-threshold", str(min_ida_threshold)))
+        if max_ida_threshold is not None:
+            cmd.extend(("--max-ida-threshold", str(max_ida_threshold)))
+        if solution_count != 1:
+            cmd.extend(("--solution-count", str(solution_count)))
+        output = self._run(cmd)
+        solutions = []
+        for line in output.splitlines():
+            if line.startswith("SOLUTION"):
+                solutions.append((tuple(line.split(":", 1)[1].strip().split()), (None,) * 5))
+        if not solutions:
+            raise NoIDASolution(f"Did not find SOLUTION line in\n{output}\n")
+        return solutions
+
+
 # ==================================================
 # phase 1
 # stage LR centers
@@ -917,8 +1078,8 @@ class LookupTableIDA555LRCenterStage(LookupTableIDA555RankedCenters):
 
     Heuristic is the max of the two component costs; a state is pruned when either table reports
     an unreachable rank. The search always starts from the live cube (``--kociemba``) and rejects
-    pre-ranked roots. ``solution_count`` returns a portfolio of optimal LR-staging solutions
-    (``group_centers_phase1_and_2`` asks for 64) that phase 2 then searches from.
+    pre-ranked roots. ``solution_count`` returns a portfolio of optimal LR-staging solutions.
+    6x6 and 7x7 keep that portfolio; native 5x5 no longer calls this search.
                . . . . .
                . . x . .
                . x . x .
@@ -2084,7 +2245,7 @@ class LookupTableIDA555Phase6:
     prefix, deduplicated and written to a roots file. Because the C search returns the first root
     that solves at the minimum threshold and knows nothing about prefix cost, the caller groups
     roots by prefix length and searches each group separately. ``reduce_333`` builds that portfolio
-    from the two shortest phase-3 endpoints with the best phase-4 lower bound. After an incumbent
+    from the shortest phase-3 endpoints with the best phase-4 lower bound. After an incumbent
     total is known, a later group is capped one move below a tie with that total.
                . U U U .
                U . . . U
@@ -2232,6 +2393,7 @@ class LookupTableIDA555Phase6:
         solution_count=1,
         find_extra=False,
         max_ida_threshold=None,
+        extra_thresholds=0,
     ):
         for filename in (self.edge_filename, self.center_filename):
             download_file_if_needed(filename)
@@ -2257,6 +2419,8 @@ class LookupTableIDA555Phase6:
             ]
             if find_extra:
                 cmd.append("--find-extra")
+            if extra_thresholds:
+                cmd.extend(("--extra-thresholds", str(extra_thresholds)))
             if max_ida_threshold is not None:
                 cmd.extend(("--max-ida-threshold", str(max_ida_threshold)))
 
@@ -2409,9 +2573,11 @@ class RubiksCube555(RubiksCube):
             return
         self.lt_init_called = True
 
-        # phase 1 - stage LR centers
-        # t-center and x-center prune tables plus the IDA that reduce_333 searches.
-        # lt_LR_t_centers_stage_ida is for larger cubes that have reduced to 555.
+        # Native phase 1 stages every center. The LR and FB solvers below stay
+        # for 6x6, 7x7, and NNNOdd.
+        self.lt_centers_stage = LookupTableIDA555CentersStage(self)
+
+        # LR center staging. lt_LR_t_centers_stage_ida is for larger cubes.
         self.lt_LR_t_centers_stage = LookupTable555LRTCenterStage(self)
         self.lt_LR_x_centers_stage = LookupTable555LRXCenterStage(self)
         self.lt_LR_centers_stage = LookupTableIDA555LRCenterStage(self)
@@ -2672,36 +2838,43 @@ class RubiksCube555(RubiksCube):
         self.solution = original_solution[:]
         return prefixes
 
-    def _best_phase6(self, prefixes):
+    def _phase6_candidates(self, prefixes, extra_moves, collect):
         """
-        Search phase 6 once per prefix length.
+        Phase-6 candidates for every prefix length, as ``(total, root, phase4, phase5, phase6)``.
 
         ``prefixes`` maps a phase-6 rank to ``(prefix_len, phase4_solution, phase5_solution)``.
-        After an incumbent total is known, a later group is searched with
-        ``--max-ida-threshold`` set to one less than that total minus its prefix
-        length. A solution must shorten the total. A prefix that can only tie
-        with a 0-move phase 6 is not searched.
+        Groups are searched shortest prefix first. Once an incumbent total is known, a group is
+        only searched up to ``extra_moves`` past it, and a group whose prefix alone is too long is
+        skipped. With ``collect`` False each group returns one solution and ``extra_moves`` is -1,
+        so a later group must beat the incumbent. With ``collect`` True each group returns every
+        phase-6 solution of its roots from its shortest length to ``extra_moves`` longer
+        (``--extra-thresholds``), and the ones within ``extra_moves`` of the best total are returned,
+        sorted by total.
         """
         roots_by_prefix_len = {}
         for rank, (prefix_len, _phase4_solution, _phase5_solution) in prefixes.items():
             roots_by_prefix_len.setdefault(prefix_len, []).append(rank)
 
+        candidates = []
         best = None
         for prefix_len, roots in sorted(roots_by_prefix_len.items()):
-            if best is not None and prefix_len >= best[0]:
+            if best is not None and prefix_len > best + extra_moves:
                 logger.info(
                     "skip phase-6 prefix length %d, incumbent total is %d",
                     prefix_len,
-                    best[0],
+                    best,
                 )
                 break
 
-            phase6_limit = None if best is None else best[0] - prefix_len - 1
+            phase6_limit = None if best is None else best + extra_moves - prefix_len
             try:
-                phase6_solution, phase6_states = self.lt_phase6.solutions_via_c(
+                results = self.lt_phase6.solutions_via_c(
                     pt_states=roots,
+                    solution_count=0 if collect else 1,
+                    find_extra=collect,
                     max_ida_threshold=phase6_limit,
-                )[0]
+                    extra_thresholds=max(extra_moves, 0) if collect else 0,
+                )
             except NoIDASolution:
                 if best is None:
                     raise
@@ -2711,32 +2884,74 @@ class RubiksCube555(RubiksCube):
                     phase6_limit,
                 )
                 continue
-            root = tuple(phase6_states[:2])
-            _prefix_len, phase4_solution, phase5_solution = prefixes[root]
-            candidate = (
-                prefix_len + len(phase6_solution),
-                len(phase6_solution),
-                phase4_solution,
-                phase5_solution,
-                phase6_solution,
-                root,
-            )
-            if best is None or candidate < best:
-                best = candidate
+            for phase6_solution, phase6_states in results:
+                root = tuple(phase6_states[:2])
+                _prefix_len, phase4_solution, phase5_solution = prefixes[root]
+                total = prefix_len + len(phase6_solution)
+                candidates.append((total, root, phase4_solution, phase5_solution, phase6_solution))
+                if best is None or total < best:
+                    best = total
 
         if best is None:
             raise SolveError("could not solve phase 6 from any phase-4/5 portfolio endpoint")
-
-        _optimal_total, _, phase4_solution, phase5_solution, phase6_solution, root = best
+        kept = sorted(candidate for candidate in candidates if candidate[0] <= best + max(extra_moves, 0))
         logger.info(
-            "phases 4, 5, and 6 lengths %d + %d + %d (%d total) from %d prefix-length groups",
-            len(phase4_solution),
-            len(phase5_solution),
-            len(phase6_solution),
-            len(phase4_solution) + len(phase5_solution) + len(phase6_solution),
+            "phase 6: %d candidates within %d moves of the best phases 4-6 total %d, from %d prefix-length groups",
+            len(kept),
+            max(extra_moves, 0),
+            best,
             len(roots_by_prefix_len),
         )
-        return root, phase4_solution, phase5_solution, phase6_solution
+        return kept
+
+    def _choose_by_3x3x3(self, candidates, best_by_rank):
+        """
+        Return ``(candidate, steps_333)`` for the candidate with the shortest phases 3-6 plus 3x3x3.
+
+        Each candidate is applied to its post-EO cube and rotated to U and F as ``solve()`` does, so
+        the 3x3x3 string is the one ``solve_333`` will solve. Each distinct string is solved once, and
+        at most ``PHASE6_SOLUTIONS_TO_EVALUATE`` distinct strings are solved. A candidate that kociemba
+        cannot solve is skipped. If none can be solved, the shortest candidate is returned with None.
+        """
+        original_state = self.state[:]
+        original_solution = self.solution[:]
+        steps_by_string = {}
+        best = None
+        try:
+            for candidate in candidates:
+                if len(steps_by_string) >= PHASE6_SOLUTIONS_TO_EVALUATE:
+                    break
+                total, root, phase4_solution, phase5_solution, phase6_solution = candidate
+                self.state = best_by_rank[root][2][:]
+                self.solution = []
+                for step in phase4_solution + phase5_solution + phase6_solution:
+                    self.rotate(step)
+                self.rotate_U_to_U()
+                self.rotate_F_to_F()
+                kociemba_string = self.get_kociemba_string(False)
+                if kociemba_string not in steps_by_string:
+                    steps_by_string[kociemba_string] = self._kociemba_steps(kociemba_string)
+                steps_333 = steps_by_string[kociemba_string]
+                if steps_333 is None:
+                    continue
+                key = (total + len(steps_333), total)
+                if best is None or key < best[0]:
+                    best = (key, candidate, len(steps_333))
+        finally:
+            self.state = original_state
+            self.solution = original_solution
+
+        if best is None:
+            return candidates[0], None
+        return best[1], best[2]
+
+    def _kociemba_steps(self, kociemba_string):
+        """The kociemba 3x3x3 solution for ``kociemba_string``, or None when kociemba cannot solve it."""
+        try:
+            output = subprocess.check_output(["kociemba", kociemba_string]).decode("utf-8")
+        except Exception:
+            return None
+        return output.splitlines()[-1].strip().split()
 
     def _apply_phase456(self, phase4_solution, phase5_solution, phase6_solution):
         """Apply phases 4, 5, and 6 to the unrecolored post-EO cube."""
@@ -2778,11 +2993,11 @@ class RubiksCube555(RubiksCube):
             raise SolveError("phase 4 cost table has no reachable four-edge choice")
         return best
 
-    def _pair_edges_from_phase3_portfolio(self):
+    def _pair_edges_from_phase3_portfolio(self, consider_solve_333: bool = False):
         """
         Rank every shortest phase-3 endpoint by its phase-4 lower bound.
 
-        The best two endpoints continue into phases 4 and 5. Their phase-6
+        The best ``PHASE3_ENDPOINT_CAP`` endpoints continue into phases 4 and 5. Their phase-6
         states are merged, and phase 6 runs once for each distinct phase
         3+4+5 prefix length. The shortest of those totals is kept.
         """
@@ -2848,23 +3063,30 @@ class RubiksCube555(RubiksCube):
             paired_endpoints,
             len(best_by_rank),
         )
-        root, phase4_solution, phase5_solution, phase6_solution = self._best_phase6(search_prefixes)
+        if consider_solve_333:
+            candidates = self._phase6_candidates(search_prefixes, PHASE6_EXTRA_MOVES, collect=True)
+            chosen, steps_333 = self._choose_by_3x3x3(candidates, best_by_rank)
+        else:
+            candidates = self._phase6_candidates(search_prefixes, -1, collect=False)
+            chosen, steps_333 = candidates[0], None
+        _total, root, phase4_solution, phase5_solution, phase6_solution = chosen
         (
             _prefix_len,
             phase3_solution,
             post_eo_state,
             post_eo_solution,
-            phase4_solution,
-            phase5_solution,
+            _phase4_solution,
+            _phase5_solution,
         ) = best_by_rank[root]
         self.state = list(post_eo_state)
         self.solution = list(post_eo_solution)
         self.print_cube_add_comment("Phase 3: edges EOed into high/low groups", len(pre_solution))
         self._apply_phase456(phase4_solution, phase5_solution, phase6_solution)
         logger.info(
-            "kept phase-3 %s with phases 4-6 length %d",
+            "kept phase-3 %s with phases 4-6 length %d%s",
             " ".join(phase3_solution),
             len(phase4_solution) + len(phase5_solution) + len(phase6_solution),
+            "" if steps_333 is None else f", 3x3x3 length {steps_333}",
         )
 
     def eo_edges(self):
@@ -2872,7 +3094,7 @@ class RubiksCube555(RubiksCube):
         Apply one shortest high/low EO.
 
         ``reduce_333`` does not use this. It ranks every shortest phase-3
-        endpoint by phase-4 cost and carries the best two into phases 4+5+6.
+        endpoint by phase-4 cost and carries the best ``PHASE3_ENDPOINT_CAP`` into phases 4+5+6.
         """
         logger.info("eo_edges called")
         tmp_solution_len = len(self.solution)
@@ -2894,17 +3116,107 @@ class RubiksCube555(RubiksCube):
 
     def group_centers_phase1_and_2(self) -> None:
         """
+        Stage every t-center and x-center without orbit-0 OLL. With the joint LR table
+        this is one search; without it, on a machine too small to build it, LR then FB.
+        """
+        self.rotate_U_to_U()
+        self.rotate_F_to_F()
+
+        if self.centers_staged() and 0 not in self.center_solution_leads_to_oll_parity():
+            return
+
+        if use_joint_centers_stage():
+            self.stage_centers_joint()
+        else:
+            self.stage_centers_LR_then_FB()
+
+    def _best_phase1_ending(self, solutions):
+        """
+        The phase-1 solution whose ending has the cheapest phase 3.
+
+        Every distinct ending is scored by the length of its shortest phase-3
+        solutions, then by the best phase-4 lower bound among the endpoints
+        ``_pair_edges_from_phase3_portfolio`` would keep (even edge swaps). The
+        cube is restored before returning.
+        """
+        if len(solutions) == 1:
+            return solutions[0][0]
+
+        original_state = self.state[:]
+        original_solution = self.solution[:]
+        best_key = None
+        best_steps = solutions[0][0]
+        seen_states = set()
+
+        for steps, _centers in solutions:
+            self.state = original_state[:]
+            self.solution = original_solution[:]
+            for step in steps:
+                self.rotate(step)
+            state_key = tuple(self.state)
+            if state_key in seen_states:
+                continue
+            seen_states.add(state_key)
+
+            pre_state = self.state[:]
+            pre_solution = self.solution[:]
+            wing_strs, phase3_solutions = self._phase3_solutions()
+            phase4_bounds = []
+            for phase3_solution in phase3_solutions:
+                self._apply_phase3_solution(phase3_solution, wing_strs, pre_state, pre_solution)
+                if not self.edge_swaps_odd(False, 0, False):
+                    phase4_bounds.append(self._min_phase4_distance())
+            if not phase4_bounds:
+                continue
+
+            key = (len(phase3_solutions[0]), min(phase4_bounds))
+            logger.info("phase 1 ending %s: phase 3 length %d, phase 4 bound %d", " ".join(steps), *key)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_steps = steps
+
+        self.state = original_state[:]
+        self.solution = original_solution[:]
+        logger.info(
+            "phase 1: kept %s of %d solutions, %d distinct endings",
+            " ".join(best_steps),
+            len(solutions),
+            len(seen_states),
+        )
+        return best_steps
+
+    def stage_centers_joint(self) -> None:
+        """
+        Stage every t-center and x-center with one search. The heuristic is the
+        joint LR t+x table read on three axes, and the search owns orbit-0 OLL.
+        The search first finds one shortest solution. If that is at most
+        ``PHASE1_PORTFOLIO_MAX_MOVES`` moves, it runs again to keep up to
+        ``PHASE1_SOLUTION_COUNT`` shortest solutions, and the one whose phase 3 is
+        cheapest is applied. Longer phase 1s apply their single solution.
+        """
+        original_state = self.state[:]
+        original_solution = self.solution[:]
+        comment_start = len(self.solution)
+        solutions = self.lt_centers_stage.solutions_via_c(solution_count=1)
+        if len(solutions[0][0]) <= PHASE1_PORTFOLIO_MAX_MOVES:
+            solutions = self.lt_centers_stage.solutions_via_c(solution_count=PHASE1_SOLUTION_COUNT)
+        for step in self._best_phase1_ending(solutions):
+            self.rotate(step)
+
+        if not self.centers_staged() or 0 in self.center_solution_leads_to_oll_parity():
+            self.state = original_state[:]
+            self.solution = original_solution[:]
+            raise SolveError("phase 1 did not stage centers")
+
+        self.print_cube_add_comment("Phase 1: centers staged", comment_start)
+
+    def stage_centers_LR_then_FB(self) -> None:
+        """
         Find up to 64 optimal phase-1 LR-center solutions, then solve phase 2
         from all distinct endpoints and keep the pair with the shortest total
         solution. Phase-1 endpoints are grouped by orbit-0 parity because phase
         2 must use a different wide-turn parity constraint for each group.
         """
-        self.rotate_U_to_U()
-        self.rotate_F_to_F()
-
-        if self.centers_staged():
-            return
-
         original_state = self.state[:]
         original_solution = self.solution[:]
         phase1_comment_start = len(self.solution)
@@ -3004,13 +3316,20 @@ class RubiksCube555(RubiksCube):
             rank: (len(phase4_solution) + len(phase5_solution), phase4_solution, phase5_solution)
             for rank, (phase4_solution, phase5_solution) in prefixes.items()
         }
-        _root, phase4_solution, phase5_solution, phase6_solution = self._best_phase6(search_prefixes)
+        candidates = self._phase6_candidates(search_prefixes, -1, collect=False)
+        _total, _root, phase4_solution, phase5_solution, phase6_solution = candidates[0]
         self.state = self.post_eo_state
         self.solution = self.post_eo_solution[:]
         self._apply_phase456(phase4_solution, phase5_solution, phase6_solution)
 
-    def reduce_333(self):
-        """Stage centers, EO, pair edges, and solve centers so the cube is a 3x3x3."""
+    def reduce_333(self, consider_solve_333: bool = True):
+        """
+        Stage centers, EO, pair edges, and solve centers so the cube is a 3x3x3.
+
+        ``consider_solve_333`` picks the phase-6 candidate by its 3x3x3 solve as well. Pass True only
+        when this cube's 3x3x3 is the one that gets solved: a top-level 5x5x5, or the fake 5x5x5 that
+        pairs a larger cube's last wing orbit. A fake 5x5x5 for an earlier orbit passes False.
+        """
         self.lt_init()
 
         if self.centers_solved() and self.edges_paired():
@@ -3020,7 +3339,7 @@ class RubiksCube555(RubiksCube):
         self.rotate_F_to_F()
 
         self.group_centers_phase1_and_2()
-        self._pair_edges_from_phase3_portfolio()
+        self._pair_edges_from_phase3_portfolio(consider_solve_333=consider_solve_333)
 
 
 def rotate_555(cube, step):

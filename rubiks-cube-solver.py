@@ -39,6 +39,13 @@ parser.add_argument(
     action="store_true",
     help="Load smaller tables to use less memory...takes longer to run",
 )
+parser.add_argument(
+    "--max-ram",
+    default=None,
+    type=float,
+    metavar="GB",
+    help="Treat the machine as having at most this many GB of RAM available, to exercise the low-memory code paths",
+)
 parser.add_argument("--openwith", default=None, type=str, help="Colors for sides U, L, etc")
 parser.add_argument("--colormap", default=None, type=str, help="Colors for sides U, L, etc")
 parser.add_argument("--order", type=str, default="URFDLB", help="order of sides in --state, default kociemba URFDLB")
@@ -60,6 +67,12 @@ if "G" in args.state:
 
 if args.debug:
     logger.setLevel(logging.DEBUG)
+
+if args.max_ram is not None:
+    # rubiks cube libraries
+    import rubikscubennnsolver.RubiksCube555 as cube555
+
+    cube555.max_ram_bytes = int(args.max_ram * 10**9)
 
 size = int(sqrt((len(args.state) / 6)))
 

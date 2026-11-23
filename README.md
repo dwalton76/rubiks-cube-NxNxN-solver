@@ -16,6 +16,7 @@ solving that 3x3x3.
 
 | Date | Commit | 4x4x4 | 5x5x5 | 6x6x6 | 7x7x7 | 8x8x8 | 9x9x9 | 10x10x10 |
 | ------ | ------ | ------ | ------ | ------ | ------ | ------ | ------ | ------ |
+| 11/30/2026 | [b2a7773c](https://github.com/dwalton76/rubiks-cube-NxNxN-solver/commit/b2a7773c41b6623b037086918284626ddb196323) | **45.2** | **73.9** | **128.3** | **178.6** | **294.8** | **355.4** | **516.4** |
 | 11/18/2026 | [d1a98505](https://github.com/dwalton76/rubiks-cube-NxNxN-solver/commit/d1a98505b025b8ab1638c0d32e493aec41f8338e) | **47.1** | 78.9 | **132.9** | **185.9** | **304** | 368 | 524.6 |
 | 09/28/2021 | [60e964d4](https://github.com/dwalton76/rubiks-cube-NxNxN-solver/commit/60e964d4cd04951427ac00e4e709de785d98cac9)| 51.6 | 78.9 | **135.7** | 193.8 | **306.4** | **368.6** | **523.4** |
 | 09/26/2021 | [b6ab34f](https://github.com/dwalton76/rubiks-cube-NxNxN-solver/commit/b6ab34f9ef0323cb55466e67a1bf4d3510a8b7c0) | 51.6 | 78.9 | 139.7 | 193.8 | **320.6** | 394.4 | **549.2** |

@@ -8,8 +8,11 @@ from pathlib import Path
 
 # rubiks cube libraries
 from rubikscubennnsolver.RubiksCube666 import (
+    INNER_X_ALL_CENTERS_INDEX_666,
+    INNER_X_ALL_CENTERS_TABLE_666,
     LR_BAR_TABLE_666,
     LR_INNER_X_STAGE_TABLE_666,
+    LR_OBLIQUE_PAIR_TABLE_666,
     RubiksCube666,
     UD_INNER_X_ORBIT1_EVEN_TABLE_666,
     UD_INNER_X_ORBIT1_ODD_TABLE_666,
@@ -25,11 +28,20 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "ida_search_666_centers_stage"
 GROUP_UNIVERSE = math.comb(16, 8)
 PRODUCT_UNIVERSE = GROUP_UNIVERSE * GROUP_UNIVERSE
+INNER_X_TABLES = tuple(
+    ROOT / path for path in (INNER_X_ALL_CENTERS_TABLE_666, INNER_X_ALL_CENTERS_INDEX_666, UD_INNER_X_STAGE_TABLE_666)
+)
+LR_OBLIQUE_PAIR = ROOT / LR_OBLIQUE_PAIR_TABLE_666
 UD_INNER_X = ROOT / UD_INNER_X_STAGE_TABLE_666
 UD_INNER_X_EVEN = ROOT / UD_INNER_X_ORBIT1_EVEN_TABLE_666
 UD_INNER_X_ODD = ROOT / UD_INNER_X_ORBIT1_ODD_TABLE_666
 LR_INNER_X = ROOT / LR_INNER_X_STAGE_TABLE_666
 LR_BAR = ROOT / LR_BAR_TABLE_666
+
+# lookup-table-6x6x6-phase2-LR-oblique-pair.sym-mod3.bin: a 4096-byte header, then 2 bits per cell
+LR_OBLIQUE_PAIR_CLASSES = 92247
+LR_OBLIQUE_PAIR_CELLS = 33916035311
+LR_OBLIQUE_PAIR_BYTES = 4096 + (LR_OBLIQUE_PAIR_CELLS + 3) // 4
 
 ORBIT_SQUARES = {
     "outer": UFBD_outer_x_centers_666,
@@ -83,10 +95,17 @@ PHASE2_ILLEGAL_MOVES = frozenset(
         "3Dw'",
         "3Fw",
         "3Fw'",
+        "3Lw",
+        "3Lw'",
+        "3Rw",
+        "3Rw'",
         "3Bw",
         "3Bw'",
     )
 )
+
+# The low-memory phase 2 keeps the 3Lw/3Rw quarter turns, which flip orbit-1 parity.
+LOW_MEMORY_PHASE2_ILLEGAL_MOVES = PHASE2_ILLEGAL_MOVES - {"3Lw", "3Lw'", "3Rw", "3Rw'"}
 
 
 def combination_rank(state):
@@ -230,8 +249,157 @@ class RankedCentersStage666Test(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage:", result.stdout)
 
-    @unittest.skipUnless(UD_INNER_X.is_file() and LR_BAR.is_file(), "phase-2 tables are not present")
-    def test_phase_two_combines_ud_inner_x_and_lr_oblique_pairing(self):
+    def inner_x_command(self, cube, *extra):
+        all_center, all_center_index, inner_x_axis = INNER_X_TABLES
+        return [
+            str(BINARY),
+            "--kociemba",
+            cube.get_kociemba_string(True),
+            "--stage-inner-x",
+            "--all-center-cost",
+            str(all_center),
+            "--all-center-index",
+            str(all_center_index),
+            "--inner-x-axis-cost",
+            str(inner_x_axis),
+            *extra,
+        ]
+
+    def run_ok(self, cmd):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    @unittest.skipUnless(all(path.is_file() for path in INNER_X_TABLES), "phase-1 tables are not present")
+    def test_phase_one_scores_the_inner_x_centers_of_all_three_axes(self):
+        self.assertIn(
+            "ALL_INNER_X_COST 0 UD_AXIS 0 LR_AXIS 0 FB_AXIS 0 COST 0",
+            self.run_ok(self.inner_x_command(self.solved, "--print-ranks")),
+        )
+
+        scrambled = RubiksCube666(solved_666, "URFDLB")
+        scrambled.rotate("3Uw")
+        self.assertIn(
+            "ALL_INNER_X_COST 1 UD_AXIS 0 LR_AXIS 1 FB_AXIS 1 COST 1",
+            self.run_ok(self.inner_x_command(scrambled, "--print-ranks")),
+        )
+
+    @unittest.skipUnless(all(path.is_file() for path in INNER_X_TABLES), "phase-1 tables are not present")
+    def test_phase_one_allows_every_move_and_owns_orbit1_parity(self):
+        output = self.run_ok(self.inner_x_command(self.solved, "--print-legal-moves", "--print-ranks"))
+        line = next(line for line in output.splitlines() if line.startswith("LEGAL_MOVES"))
+        self.assertEqual(line.split()[1:], list(moves_666))
+
+        output = self.run_ok(self.inner_x_command(self.solved, "--orbit1-need-odd-w"))
+        solution = next(line for line in output.splitlines() if line.startswith("SOLUTION")).split(":", 1)[1].split()
+        orbit1_quarter_turns = [move for move in solution if move.startswith("3") and not move.endswith("2")]
+        self.assertTrue(solution)
+        self.assertEqual(len(orbit1_quarter_turns) % 2, 1, solution)
+        cube = RubiksCube666(solved_666, "URFDLB")
+        for move in solution:
+            cube.rotate(move)
+        self.assertTrue(cube.inner_x_centers_staged())
+
+    @unittest.skipUnless(all(path.is_file() for path in INNER_X_TABLES), "phase-1 tables are not present")
+    def test_phase_one_solution_count_zero_lists_all_shortest_solutions(self):
+        scrambled = RubiksCube666(solved_666, "URFDLB")
+        scrambled.rotate("3Fw")
+        one = self.run_ok(self.inner_x_command(scrambled, "--solution-count", "1"))
+        self.assertEqual(sum(line.startswith("SOLUTION") for line in one.splitlines()), 1)
+
+        every = self.run_ok(self.inner_x_command(scrambled, "--solution-count", "0"))
+        lines = [line for line in every.splitlines() if line.startswith("SOLUTION")]
+        self.assertGreater(len(lines), 1)
+        self.assertEqual({line.split("(")[1].split()[0] for line in lines}, {"1"})
+
+    def write_unseen_pair_table(self, path, unseen_cost):
+        """A partial table in which every cell is unseen, so every pair cost is unseen_cost."""
+        header = struct.pack(
+            "<8sIIQII31Q", b"LROP6661", LR_OBLIQUE_PAIR_CLASSES, unseen_cost, LR_OBLIQUE_PAIR_CELLS, 0, 1, *([0] * 31)
+        )
+        with open(path, "wb") as table:
+            table.write(header)
+            table.truncate(LR_OBLIQUE_PAIR_BYTES)
+
+    def lr_centers_command(self, cube, table, *extra):
+        return [
+            str(BINARY),
+            "--kociemba",
+            cube.get_kociemba_string(True),
+            "--stage-lr-centers",
+            "--lr-oblique-pair-cost",
+            str(table),
+            *extra,
+        ]
+
+    def test_phase_two_keeps_inner_x_and_reads_the_pair_table_header(self):
+        table = Path(self.tempdir.name) / "pair.bin"
+        self.write_unseen_pair_table(table, 3)
+        output = self.run_ok(self.lr_centers_command(self.solved, table, "--print-legal-moves", "--print-ranks"))
+        line = next(line for line in output.splitlines() if line.startswith("LEGAL_MOVES"))
+        self.assertEqual(line.split()[1:], [move for move in moves_666 if move not in PHASE2_ILLEGAL_MOVES])
+        self.assertIn("LR oblique pair table is partial: unseen cells cost 3", output)
+        self.assertIn("LR_OBLIQUE_PAIR_COST 3 OUTER_X_COST 0 COST 3", output)
+
+        moved = RubiksCube666(solved_666, "URFDLB")
+        moved.rotate("Uw")
+        self.assertIn("OUTER_X_COST 1 ", self.run_ok(self.lr_centers_command(moved, table, "--print-ranks")))
+
+        with open(table, "r+b") as fh:
+            fh.truncate(LR_OBLIQUE_PAIR_BYTES - 1)
+        result = subprocess.run(self.lr_centers_command(self.solved, table, "--print-ranks"), capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(LR_OBLIQUE_PAIR_BYTES).encode(), result.stderr)
+
+        with open(table, "r+b") as fh:
+            fh.truncate(LR_OBLIQUE_PAIR_BYTES)
+            fh.write(b"NOTATABL")
+        result = subprocess.run(self.lr_centers_command(self.solved, table, "--print-ranks"), capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"is not a 6x6x6 LR oblique pair table", result.stderr)
+
+    def test_phase_two_needs_its_table_and_only_one_mode(self):
+        result = subprocess.run(
+            [str(BINARY), "--kociemba", self.solved.get_kociemba_string(True), "--stage-lr-centers"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stdout)
+
+        result = subprocess.run(
+            [
+                str(BINARY),
+                "--kociemba",
+                self.solved.get_kociemba_string(True),
+                "--stage-inner-x",
+                "--stage-lr-centers",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("select only one center-stage mode", result.stderr)
+
+    @unittest.skipUnless(LR_OBLIQUE_PAIR.is_file(), "LR oblique pair table is not present")
+    def test_phase_two_solves_a_short_scramble_optimally(self):
+        self.assertIn(
+            "LR_OBLIQUE_PAIR_COST 0 OUTER_X_COST 0 COST 0",
+            self.run_ok(self.lr_centers_command(self.solved, LR_OBLIQUE_PAIR, "--print-ranks")),
+        )
+        scrambled = RubiksCube666(solved_666, "URFDLB")
+        for move in ("Rw", "U", "Fw2", "3Lw2", "B"):
+            scrambled.rotate(move)
+        output = self.run_ok(self.lr_centers_command(scrambled, LR_OBLIQUE_PAIR))
+        solution = next(line for line in output.splitlines() if line.startswith("SOLUTION")).split(":", 1)[1].split()
+        self.assertLessEqual(len(solution), 5)
+        for move in solution:
+            scrambled.rotate(move)
+        self.assertTrue(scrambled.LR_centers_staged())
+        self.assertTrue(scrambled.inner_x_centers_staged())
+
+    @unittest.skipUnless(UD_INNER_X.is_file() and LR_BAR.is_file(), "low-memory phase-2 tables are not present")
+    def test_low_memory_phase_two_combines_ud_inner_x_and_lr_oblique_pairing(self):
         result = subprocess.run(
             [
                 str(BINARY),
@@ -254,7 +422,7 @@ class RankedCentersStage666Test(unittest.TestCase):
         self.assertIn("UD_INNER_X_COST 0 LR_BAR_COST 0", result.stdout)
 
     @unittest.skipUnless(LR_INNER_X.is_file(), "LR inner-x table is not present")
-    def test_phase_one_stages_lr_inner_x_only(self):
+    def test_low_memory_phase_one_stages_lr_inner_x_only(self):
         result = subprocess.run(
             [
                 str(BINARY),
@@ -274,7 +442,7 @@ class RankedCentersStage666Test(unittest.TestCase):
         self.assertIn("LR_INNER_X_COST 0 COST 0", result.stdout)
 
     @unittest.skipUnless(LR_INNER_X.is_file(), "LR inner-x table is not present")
-    def test_phase_one_solution_count_zero_lists_all_shortest_solutions(self):
+    def test_low_memory_phase_one_solution_count_zero_lists_all_shortest_solutions(self):
         scrambled = RubiksCube666(solved_666, "URFDLB")
         scrambled.rotate("3Fw")
         cmd = [
@@ -297,8 +465,8 @@ class RankedCentersStage666Test(unittest.TestCase):
         lengths = {line.split("(")[1].split()[0] for line in all_lines}
         self.assertEqual(len(lengths), 1)
 
-    @unittest.skipUnless(UD_INNER_X.is_file(), "UD inner-x table is not present")
-    def test_phase_two_preserves_lr_inner_x_but_keeps_three_lr_quarters(self):
+    @unittest.skipUnless(UD_INNER_X.is_file() and LR_BAR.is_file(), "low-memory phase-2 tables are not present")
+    def test_low_memory_phase_two_preserves_lr_inner_x_but_keeps_three_lr_quarters(self):
         result = subprocess.run(
             [
                 str(BINARY),
@@ -317,11 +485,11 @@ class RankedCentersStage666Test(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         line = next(line for line in result.stdout.splitlines() if line.startswith("LEGAL_MOVES"))
-        self.assertEqual(line.split()[1:], [move for move in moves_666 if move not in PHASE2_ILLEGAL_MOVES])
+        self.assertEqual(line.split()[1:], [move for move in moves_666 if move not in LOW_MEMORY_PHASE2_ILLEGAL_MOVES])
         self.assertIn("3Lw", line.split())
         self.assertIn("3Rw", line.split())
 
-    def _phase_two_ranks(self, cube, *extra):
+    def _low_memory_phase_two_ranks(self, cube, *extra):
         result = subprocess.run(
             [
                 str(BINARY),
@@ -344,7 +512,7 @@ class RankedCentersStage666Test(unittest.TestCase):
         return {tokens[index]: int(tokens[index + 1]) for index in range(0, len(tokens), 2)}, result.stdout
 
     @unittest.skipUnless(UD_INNER_X.is_file(), "UD inner-x table is not present")
-    def test_phase_two_requires_lr_bar_table(self):
+    def test_low_memory_phase_two_requires_lr_bar_table(self):
         result = subprocess.run(
             [
                 str(BINARY),
@@ -387,8 +555,8 @@ class RankedCentersStage666Test(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("is not an LR bar table", result.stderr)
 
-    @unittest.skipUnless(UD_INNER_X.is_file() and LR_BAR.is_file(), "phase-2 tables are not present")
-    def test_phase_two_lr_bar_table_is_max_with_the_center_table(self):
+    @unittest.skipUnless(UD_INNER_X.is_file() and LR_BAR.is_file(), "low-memory phase-2 tables are not present")
+    def test_low_memory_phase_two_lr_bar_table_is_max_with_the_center_table(self):
         samples = (
             (0, ()),
             (1, ("Fw", "3Lw")),
@@ -402,7 +570,7 @@ class RankedCentersStage666Test(unittest.TestCase):
             cube = RubiksCube666(solved_666, "URFDLB")
             for move in sequence:
                 cube.rotate(move)
-            ranks, output = self._phase_two_ranks(
+            ranks, output = self._low_memory_phase_two_ranks(
                 cube,
                 "--lr-bar-cost",
                 str(LR_BAR),
@@ -421,7 +589,7 @@ class RankedCentersStage666Test(unittest.TestCase):
         missed = RubiksCube666(solved_666, "URFDLB")
         for move in samples[-1][1]:
             missed.rotate(move)
-        plain, _ = self._phase_two_ranks(missed, "--lr-bar-cost", str(LR_BAR))
+        plain, _ = self._low_memory_phase_two_ranks(missed, "--lr-bar-cost", str(LR_BAR))
         self.assertGreater(plain["LR_BAR_COST"], 3)
 
         result = subprocess.run(
@@ -469,18 +637,18 @@ class RankedCentersStage666Test(unittest.TestCase):
         UD_INNER_X.is_file() and UD_INNER_X_EVEN.is_file() and UD_INNER_X_ODD.is_file(),
         "orbit1 inner-x tables are not present",
     )
-    def test_phase_two_orbit1_tables_match_the_requirement(self):
+    def test_low_memory_phase_two_orbit1_tables_match_the_requirement(self):
         flags = (
             "--ud-inner-x-even-cost",
             str(UD_INNER_X_EVEN),
             "--ud-inner-x-odd-cost",
             str(UD_INNER_X_ODD),
         )
-        even, _ = self._phase_two_ranks(self.solved, "--orbit1-need-even-w", *flags)
+        even, _ = self._low_memory_phase_two_ranks(self.solved, "--orbit1-need-even-w", *flags)
         self.assertEqual(even["ORBIT1_COST"], 0)
         self.assertEqual(even["COST"], 0)
 
-        odd, _ = self._phase_two_ranks(self.solved, "--orbit1-need-odd-w", *flags)
+        odd, _ = self._low_memory_phase_two_ranks(self.solved, "--orbit1-need-odd-w", *flags)
         self.assertEqual(odd["UD_INNER_X_COST"], 0)
         self.assertEqual(odd["LR_BAR_COST"], 0)
         self.assertEqual(odd["ORBIT1_COST"], 7)
@@ -488,7 +656,7 @@ class RankedCentersStage666Test(unittest.TestCase):
 
         moved = RubiksCube666(solved_666, "URFDLB")
         moved.rotate("3Lw")
-        after, _ = self._phase_two_ranks(moved, "--orbit1-need-odd-w", *flags)
+        after, _ = self._low_memory_phase_two_ranks(moved, "--orbit1-need-odd-w", *flags)
         self.assertEqual(after["ORBIT1_COST"], 1)
 
     def test_zero_byte_is_absent_and_file_size_is_enforced(self):
@@ -506,7 +674,7 @@ class RankedCentersStage666Test(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(str(PRODUCT_UNIVERSE), result.stderr)
 
-    def test_legal_moves_match_phase_four(self):
+    def test_legal_moves_match_phase_three(self):
         self.write_tables([self.solved])
         result = subprocess.run(
             self.command(self.solved, "--print-legal-moves", "--print-ranks"),
@@ -584,7 +752,7 @@ class RankedCentersStage666Test(unittest.TestCase):
         result = subprocess.run(cmd, capture_output=True, text=True)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("keeping 1 of 2 roots after phase-2 heuristic ranking", result.stdout)
+        self.assertIn("keeping 1 of 2 roots after heuristic ranking", result.stdout)
         self.assertIn("ROOT_INDEX 22", result.stdout)
         self.assertIn("SOLUTION (0 steps)", result.stdout)
 

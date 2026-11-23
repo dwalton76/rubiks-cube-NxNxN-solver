@@ -8,51 +8,62 @@ wings so the remaining puzzle is a 5x5x5. ``RubiksCube666.reduce_555`` does
 that reduction; ``group_edges`` (via the 5x5x5 solver) then pairs the outer
 wings and ``solve_333`` finishes the cube.
 
-Each IDA phase is guided by prune tables. Phases 3 and 4 are searched as a
-portfolio: many solutions of the earlier phase are collected, later phases
-are solved from those endpoints, and the shortest combined path is kept.
+Each IDA phase is guided by prune tables. Phases 2 and 3 are searched as a
+portfolio: many solutions of the earlier phase are collected, the next phase
+is solved from those endpoints, and the shortest combined path is kept.
 
-Phase 1 - stage LR inner x-centers
-    One fixed-axis C(24,8) table stages the eight LR inner x-centers. No
-    oblique occupancy restriction is needed because phase 2 can still use
-    3Lw/3Rw quarter turns. Every shortest solution is kept.
-
-Phase 2 - pair LR obliques and stage UD inner x-centers
-    Distinct phase-1 endings are ranked by the phase-2 heuristic and the best
-    eight become roots of one search. A second C(24,8) table stages UD inner
-    x-centers while that search pairs all eight LR obliques anywhere. Cost is
-    the max of that table, the orbit-1 parity distance, and a symmetry-reduced
-    depth-3 LR bar table keyed on which oblique stickers hold L or R. A miss
-    checks all legal moves: a depth-3 neighbor costs 4, while no such neighbor
-    proves a cost of 5. The first root that solves at the shortest depth is
-    kept. Equal heuristic costs try the ending with more LR oblique pairs
-    first. It preserves phase 1 by forbidding 3Uw/3Dw/3Fw/3Bw quarter turns,
-    while 3Lw/3Rw quarters remain available to rebalance the oblique orbits.
+Phase 1 - stage the inner x-centers
+    The inner x-centers move like 4x4x4 centers, so the 4x4x4 all-center
+    staging table is the exact distance. Every shortest solution is kept.
     This phase owns orbit-1 OLL.
 
-Phase 3 - stage the remaining LR centers
-    Map the outer 5x5 of each face onto a fake 5x5x5 and stage its LR
-    centers. ``stage_LR_and_UD_centers`` takes a portfolio of those solutions
-    (default 64) and searches phase 4 from all distinct endpoints in one C
-    process.
+Phase 2 - stage the LR obliques and outer x-centers
+    The 128 distinct phase-1 endings with the lowest phase-2 heuristic become
+    roots of one search. A symmetry-reduced C(24,8)^2 table of the LR left and
+    right obliques (depth mod 3) and a C(24,8) outer x-center table guide it.
+    It preserves phase 1 by forbidding 3Xw quarter turns. The first root that
+    solves at the shortest depth is kept with up to 32 of its solutions.
 
-Phase 4 - stage UD left/right obliques and outer x-centers
+Phase 3 - stage UD left/right obliques and outer x-centers
     Ranked pairwise tables move the UD left/right obliques and outer x-centers
-    onto UD. This phase owns orbit-0 OLL. The search keeps the shortest
-    phase-3 plus phase-4 pair.
+    onto UD, searched from all distinct phase-2 endpoints in one C process.
+    This phase owns orbit-0 OLL. The search keeps the shortest phase-2 plus
+    phase-3 pair.
 
-Phase 5 - daisy-solve all centers
+Phase 4 - daisy-solve all centers
     Three 70^5 inner-x-spine tables guide a dedicated C IDA. Every table sees
     all three inner x-center orbits plus both obliques from one axis. That
     pairs every oblique and solves every inner x-center. Outer x-centers are
     left for the 5x5x5.
 
-Phase 6 - EO the inside wings
+Phase 5 - EO the inside wings
     The inside wings are then paired by ``pair_inside_edges_via_444``, which maps
     the 6x6x6 slices a 4x4x4 can see onto a fake 4x4x4 and runs the whole 4x4x4
     reduction on it. That is where the inside wings get EOed, so the 6x6x6 needs
     no EO phase of its own. Those moves leave the daisy intact because the fake
     4x4x4 ends with its own centers solved.
+
+Low-memory phases 1-3
+    The phase-2 pair table is read at random, so it must fit in RAM. When
+    MemAvailable is below LR_OBLIQUE_PAIR_RAM_BYTES_666, or the table is
+    missing and the machine cannot build it, phases 1 and 2 are replaced by:
+
+    - phase 1: stage the LR inner x-centers, keeping every shortest solution;
+    - phase 2: stage the UD inner x-centers and pair the LR obliques, searched
+      from the distinct phase-1 endings with the LR bar table. This phase owns
+      orbit-1 OLL;
+    - phase 3: stage the remaining LR centers on a fake 5x5x5, keeping 64
+      solutions.
+
+    The UD staging, daisy and inside-wing phases (3-5 above) then run
+    unchanged from those endpoints.
+
+Outer wings
+    ``group_edges`` pairs the outer wings on a fake 5x5x5 whose midges are the
+    paired inside wings. Its corners, centers and edges are this cube's, so the
+    3x3x3 it leaves is the one ``solve_333`` solves. The fake 5x5x5 therefore
+    scores its phase-6 candidates by their 3x3x3 solve, as a top-level 5x5x5
+    does. Every larger cube does the same for its last wing orbit.
 """
 
 # standard libraries
@@ -66,7 +77,7 @@ import tempfile
 from rubikscubennnsolver import SolveError
 from rubikscubennnsolver.LookupTable import download_file_if_needed
 from rubikscubennnsolver.RubiksCube444 import RubiksCube444, solved_444
-from rubikscubennnsolver.RubiksCube555 import RubiksCube555, solved_555
+from rubikscubennnsolver.RubiksCube555 import RubiksCube555, available_ram_bytes, solved_555
 from rubikscubennnsolver.RubiksCubeNNNEvenEdges import RubiksCubeNNNEvenEdges
 from rubikscubennnsolver.swaps import swaps_666
 
@@ -90,6 +101,12 @@ moves_666 = (
     # "3F", "3F'", "3F2", "3B", "3B'", "3B2"
 )
 solved_666 = "UUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUURRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+# state squares in get_kociemba_string(True) order: U R F D L B
+kociemba_order_666 = (
+    tuple(range(1, 37)) + tuple(range(109, 145)) + tuple(range(73, 109))
+    + tuple(range(181, 217)) + tuple(range(37, 73)) + tuple(range(145, 181))
+)
 
 corners_666 = (
     1, 6, 31, 36,
@@ -322,9 +339,244 @@ PHASE5_ILLEGAL_MOVES = (
 
 # ==================================================
 # phase 1
+# stage the inner x-centers of all three axes
+# ==================================================
+INNER_X_ALL_CENTERS_TABLE_666 = "lookup-tables/lookup-table-4x4x4-step12-all-centers-stage-symmetry.cost-only.bin"
+INNER_X_ALL_CENTERS_INDEX_666 = f"{INNER_X_ALL_CENTERS_TABLE_666}.symmetry-index.bin"
+UD_INNER_X_STAGE_TABLE_666 = "lookup-tables/lookup-table-6x6x6-step11-UD-inner-x-centers-stage-binary.cost-only.bin"
+
+
+class LookupTableIDA666InnerXCentersStage:
+    """
+    Stage the 24 inner x-centers: UD on U/D, LR on L/R and FB on F/B.
+
+    Only 3Xw quarter turns move inner x-centers between faces, and they act on
+    them exactly as 4x4x4 wide turns act on the 4x4x4 centers; every other move
+    only spins a face. The 4x4x4 all-center staging table (48-symmetry reduced)
+    is therefore the exact phase-1 distance. The C search reads the 6x6x6 UD
+    inner-x table for each axis first: each axis alone is a lower bound and
+    that table stays in cache, so most nodes never touch the larger table.
+
+                 . . . . . .
+                 . . . . . .
+                 . . U U . .
+                 . . U U . .
+                 . . . . . .
+                 . . . . . .
+
+    . . . . . .  . . . . . .  . . . . . .  . . . . . .
+    . . . . . .  . . . . . .  . . . . . .  . . . . . .
+    . . L L . .  . . F F . .  . . L L . .  . . F F . .
+    . . L L . .  . . F F . .  . . L L . .  . . F F . .
+    . . . . . .  . . . . . .  . . . . . .  . . . . . .
+    . . . . . .  . . . . . .  . . . . . .  . . . . . .
+
+                 . . . . . .
+                 . . . . . .
+                 . . U U . .
+                 . . U U . .
+                 . . . . . .
+                 . . . . . .
+
+    Every move is legal. This phase owns orbit-1 OLL: its 3Xw quarter-turn
+    count fixes the inside-wing parity, and no later phase makes a 3Xw quarter
+    turn. ``--solution-count 0`` collects every shortest solution so phase 2
+    can search from each distinct ending.
+    """
+
+    def __init__(self, parent):
+        self.parent = parent
+        download_file_if_needed(INNER_X_ALL_CENTERS_TABLE_666)
+        download_file_if_needed(INNER_X_ALL_CENTERS_INDEX_666)
+        download_file_if_needed(UD_INNER_X_STAGE_TABLE_666)
+
+    def solutions_via_c(self):
+        """Return every shortest phase-1 solution as a tuple of moves."""
+        orbits_with_oll = self.parent.center_solution_leads_to_oll_parity()
+        cmd = [
+            "./ida_search_666_centers_stage",
+            "--kociemba",
+            self.parent.get_kociemba_string(True),
+            "--stage-inner-x",
+            "--all-center-cost",
+            INNER_X_ALL_CENTERS_TABLE_666,
+            "--all-center-index",
+            INNER_X_ALL_CENTERS_INDEX_666,
+            "--inner-x-axis-cost",
+            UD_INNER_X_STAGE_TABLE_666,
+            "--orbit1-need-odd-w" if 1 in orbits_with_oll else "--orbit1-need-even-w",
+            "--solution-count",
+            "0",
+        ]
+        logger.info("%s: solving via C\n%s", self.__class__.__name__, " ".join(cmd))
+        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+        self.parent.solve_via_c_output = output
+        solutions = []
+        for line in output.splitlines():
+            logger.info("%s", line)
+            if line.startswith("SOLUTION"):
+                solutions.append(tuple(line.split(":", 1)[1].strip().split()))
+        if not solutions:
+            raise SolveError(f"ida_search_666_centers_stage returned no phase-1 solution\n{output}")
+        return solutions
+
+
+# ==================================================
+# phase 2
+# stage the LR obliques and outer x-centers
+# ==================================================
+# Built in rubiks-cube-lookup-tables by `make 666-lr-oblique-pair`.
+LR_OBLIQUE_PAIR_TABLE_666 = "lookup-tables/lookup-table-6x6x6-phase2-LR-oblique-pair.sym-mod3.bin"
+# The 8.5 GB table plus headroom. Phase 2 reads it at random, so a table that does not fit in RAM thrashes.
+LR_OBLIQUE_PAIR_RAM_BYTES_666 = 10 * 10**9
+# `make 666-lr-oblique-pair` peaks at about 33 GB while it runs.
+LR_OBLIQUE_PAIR_BUILD_RAM_BYTES_666 = 36 * 10**9
+PHASE2_ROOT_CAP_666 = 128
+PHASE2_SOLUTION_COUNT_666 = 32
+
+
+def use_lr_oblique_pair_table():
+    """
+    True when phases 1 and 2 can use the LR oblique pair table, False for the low-memory phases.
+
+    A machine without the RAM to hold the table always uses the low-memory phases. A missing
+    table falls back too, unless the machine has enough free RAM to run ``make 666-lr-oblique-pair``,
+    in which case the solve stops with that command instead.
+    """
+    available = available_ram_bytes()
+    if available is not None and available < LR_OBLIQUE_PAIR_RAM_BYTES_666:
+        logger.warning(
+            "%.1f GB of RAM is available, less than the %.0f GB needed to hold %s; "
+            "using the low-memory 6x6x6 phases 1-3",
+            available / 1e9,
+            LR_OBLIQUE_PAIR_RAM_BYTES_666 / 1e9,
+            LR_OBLIQUE_PAIR_TABLE_666,
+        )
+        return False
+    if os.path.exists(LR_OBLIQUE_PAIR_TABLE_666):
+        return True
+    if available is not None and available >= LR_OBLIQUE_PAIR_BUILD_RAM_BYTES_666:
+        print(
+            f"{available / 1e9:.0f} GB of RAM is available, enough to build the 6x6x6 LR oblique pair table "
+            f"(about {LR_OBLIQUE_PAIR_BUILD_RAM_BYTES_666 / 1e9:.0f} GB).",
+            file=sys.stderr,
+        )
+        download_file_if_needed(LR_OBLIQUE_PAIR_TABLE_666)
+    logger.warning(
+        "%s is missing and this machine has %s of RAM available, less than the %.0f GB needed to build it; "
+        "using the low-memory 6x6x6 phases 1-3",
+        LR_OBLIQUE_PAIR_TABLE_666,
+        "an unknown amount" if available is None else f"{available / 1e9:.1f} GB",
+        LR_OBLIQUE_PAIR_BUILD_RAM_BYTES_666 / 1e9,
+    )
+    return False
+
+
+class LookupTableIDA666LRCentersStage:
+    """
+    With the inner x-centers staged, move the LR left obliques, right obliques
+    and outer x-centers onto L and R.
+
+                 . . . . . .
+                 . x x x x .
+                 . x . . x .
+                 . x . . x .
+                 . x x x x .
+                 . . . . . .
+
+    . . . . . .  . . . . . .  . . . . . .  . . . . . .
+    . L L L L .  . x x x x .  . L L L L .  . x x x x .
+    . L . . L .  . x . . x .  . L . . L .  . x . . x .
+    . L . . L .  . x . . x .  . L . . L .  . x . . x .
+    . L L L L .  . x x x x .  . L L L L .  . x x x x .
+    . . . . . .  . . . . . .  . . . . . .  . . . . . .
+
+                 . . . . . .
+                 . x x x x .
+                 . x . . x .
+                 . x . . x .
+                 . x x x x .
+                 . . . . . .
+
+    Every move except the 3Xw quarter turns is legal, so the inner x-centers
+    stay staged and orbit-1 parity does not change. The cost is the max of:
+
+    - the joint left + right oblique table. C(24,8)^2 states reduce under the
+      16 LR-axis symmetries to 33,916,035,311 cells, stored as depth mod 3 in
+      two bits each (8.5 GB). The search carries each node's exact depth and
+      reads a child's from it, since the two differ by at most one.
+    - the outer x-center distance, a C(24,8) breadth-first table the C search
+      builds at startup.
+
+    ``solutions_via_c(roots)`` searches the phase-1 endings with the lowest
+    phase-2 heuristic in one process. It returns the first root that solves at
+    the shortest depth with up to PHASE2_SOLUTION_COUNT_666 of its shortest
+    solutions, which phase 3 then searches as a portfolio.
+    """
+
+    def __init__(self, parent):
+        self.parent = parent
+        download_file_if_needed(LR_OBLIQUE_PAIR_TABLE_666)
+
+    def solutions_via_c(self, roots, root_cap=PHASE2_ROOT_CAP_666, solution_count=PHASE2_SOLUTION_COUNT_666):
+        """
+        Return ``(root_index, solutions)``.
+
+        ``roots`` is ``(index, kociemba)`` for each distinct phase-1 ending.
+        """
+        with tempfile.NamedTemporaryFile(mode="w", prefix="666-phase2-roots-", suffix=".txt", delete=False) as fh:
+            roots_filename = fh.name
+            for root_index, kociemba in roots:
+                fh.write(f"{root_index},0,0,{kociemba}\n")
+
+        cmd = [
+            "./ida_search_666_centers_stage",
+            "--stage-lr-centers",
+            "--lr-oblique-pair-cost",
+            LR_OBLIQUE_PAIR_TABLE_666,
+            "--kociemba-file",
+            roots_filename,
+            "--root-cap",
+            str(root_cap),
+            "--solution-count",
+            str(solution_count),
+        ]
+        try:
+            logger.info("%s: solving via C\n%s", self.__class__.__name__, " ".join(cmd))
+            lines = []
+            with subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            ) as proc:
+                for line in proc.stdout:
+                    lines.append(line)
+                    logger.info("%s", line.rstrip("\n"))
+                returncode = proc.wait()
+        finally:
+            os.unlink(roots_filename)
+
+        output = "".join(lines)
+        self.parent.solve_via_c_output = output
+        root_index = None
+        solutions = []
+        for line in output.splitlines():
+            if line.startswith("ROOT_INDEX "):
+                root_index = int(line.split()[1])
+            elif line.startswith("SOLUTION"):
+                solutions.append(tuple(line.split(":", 1)[1].strip().split()))
+
+        if root_index is None or not solutions:
+            raise SolveError(f"ida_search_666_centers_stage failed with exit {returncode}\n{output}")
+        return root_index, solutions
+
+
+# ==================================================
+# low-memory phase 1
 # stage LR inner x-centers
 # ==================================================
-UD_INNER_X_STAGE_TABLE_666 = "lookup-tables/lookup-table-6x6x6-step11-UD-inner-x-centers-stage-binary.cost-only.bin"
 UD_INNER_X_ORBIT1_EVEN_TABLE_666 = (
     "lookup-tables/lookup-table-6x6x6-step11-UD-inner-x-centers-stage-orbit1-even.cost-only.bin"
 )
@@ -334,7 +586,7 @@ UD_INNER_X_ORBIT1_ODD_TABLE_666 = (
 # Built with the other 6x6 tables by `make 666-tables`.
 LR_BAR_TABLE_666 = "lookup-tables/lookup-table-6x6x6-phase2-LR-oblique-bars.sym-depth3.hash.bin"
 LR_INNER_X_STAGE_TABLE_666 = "lookup-tables/lookup-table-6x6x6-step12-LR-inner-x-centers-stage-binary.cost-only.bin"
-PHASE2_ROOT_CAP_666 = 8
+LOW_MEMORY_PHASE2_ROOT_CAP_666 = 8
 
 
 class LookupTableIDA666LRInnerXCentersStage:
@@ -381,8 +633,6 @@ class LookupTableIDA666LRInnerXCentersStage:
 
     The table alone is the heuristic. ``--solution-count 0`` collects every
     solution at the shortest length. Phase 2 searches every distinct ending.
-    A direct ``solve_via_c`` call still applies the ending with the most LR
-    oblique pairs.
     """
 
     def __init__(self, parent):
@@ -413,40 +663,11 @@ class LookupTableIDA666LRInnerXCentersStage:
             raise SolveError(f"ida_search_666_centers_stage returned no phase-1 solution\n{output}")
         return solutions
 
-    def solve_via_c(self) -> None:
-        solutions = self.solutions_via_c()
-        original_state = self.parent.state[:]
-        original_solution = self.parent.solution[:]
-        best_steps = None
-        best_paired = -1
-        for steps in solutions:
-            self.parent.state = original_state[:]
-            self.parent.solution = original_solution[:]
-            for step in steps:
-                self.parent.rotate(step)
-            paired = self.parent.LR_oblique_pair_count()
-            if paired > best_paired:
-                best_paired = paired
-                best_steps = steps
-
-        self.parent.state = original_state[:]
-        self.parent.solution = original_solution[:]
-        for step in best_steps:
-            self.parent.rotate(step)
-        logger.info(
-            "%s: chose 1 of %d shortest solutions with %d/8 LR oblique pairs",
-            self.__class__.__name__,
-            len(solutions),
-            best_paired,
-        )
-
 
 # ==================================================
-# phase 2
+# low-memory phase 2
 # stage UD inner x-centers and pair LR obliques while preserving LR inner x
 # ==================================================
-
-
 class LookupTableIDA666UDInnerXCentersStageLRObliquePairing:
     """
     Stage the eight UD inner x-centers while pairing all eight LR obliques.
@@ -498,7 +719,7 @@ class LookupTableIDA666UDInnerXCentersStageLRObliquePairing:
     gives cost 4, and no child gives a lower bound of 5. Two more C(24, 8) files
     give the phase-2 distance to the staged centers with even or odd orbit-1
     parity. The search keeps both loaded and switches on each 3Lw or 3Rw
-    quarter.     The cost is the max of the UD inner-x table, the bar table, and
+    quarter. The cost is the max of the UD inner-x table, the bar table, and
     that parity cost, with no multiplier. ``solution_via_c(roots)`` searches
     the eight phase-1 endings with the lowest phase-2 heuristic in one process.
     Each root carries its own orbit-1 requirement. Equal heuristic costs try
@@ -521,7 +742,18 @@ class LookupTableIDA666UDInnerXCentersStageLRObliquePairing:
         download_file_if_needed(UD_INNER_X_ORBIT1_ODD_TABLE_666)
         download_file_if_needed(LR_BAR_TABLE_666)
 
-    def _command(self, roots_filename=None, root_cap=None):
+    def solution_via_c(self, roots, root_cap=LOW_MEMORY_PHASE2_ROOT_CAP_666):
+        """
+        Return ``(root_index, steps)`` for the first phase-1 root that solves at the shortest depth.
+
+        ``roots`` is ``(index, kociemba, orbits_with_oll, paired_count)``.
+        """
+        with tempfile.NamedTemporaryFile(mode="w", prefix="666-phase2-roots-", suffix=".txt", delete=False) as fh:
+            roots_filename = fh.name
+            for root_index, kociemba, orbits_with_oll, _paired in roots:
+                orbit1_requirement = 1 if 1 in orbits_with_oll else 2
+                fh.write(f"{root_index},0,{orbit1_requirement},{kociemba}\n")
+
         cmd = [
             "./ida_search_666_centers_stage",
             "--stage-ud-inner-x-pair-lr-obliques",
@@ -533,35 +765,12 @@ class LookupTableIDA666UDInnerXCentersStageLRObliquePairing:
             UD_INNER_X_ORBIT1_ODD_TABLE_666,
             "--lr-bar-cost",
             LR_BAR_TABLE_666,
+            "--kociemba-file",
+            roots_filename,
+            "--root-cap",
+            str(root_cap),
         ]
-        if roots_filename:
-            cmd.extend(("--kociemba-file", roots_filename))
-        else:
-            cmd.extend(("--kociemba", self.parent.get_kociemba_string(True)))
-            orbits_with_oll = self.parent.center_solution_leads_to_oll_parity()
-            cmd.append("--orbit1-need-odd-w" if 1 in orbits_with_oll else "--orbit1-need-even-w")
-        if root_cap is not None:
-            cmd.extend(("--root-cap", str(root_cap)))
-        return cmd
-
-    def solution_via_c(self, roots=None, root_cap=None):
-        """
-        Return ``(root_index, steps)`` for one cube, or for every phase-1 root.
-
-        ``roots`` is ``(index, kociemba, orbits_with_oll, paired_count)``. The C
-        search prints ``ROOT_INDEX`` for the first root that solves at the
-        shortest depth.
-        """
-        roots_filename = None
-        if roots:
-            with tempfile.NamedTemporaryFile(mode="w", prefix="666-phase2-roots-", suffix=".txt", delete=False) as fh:
-                roots_filename = fh.name
-                for root_index, kociemba, orbits_with_oll, _paired in roots:
-                    orbit1_requirement = 1 if 1 in orbits_with_oll else 2
-                    fh.write(f"{root_index},0,{orbit1_requirement},{kociemba}\n")
-
         try:
-            cmd = self._command(roots_filename, root_cap)
             logger.info("%s: solving via C\n%s", self.__class__.__name__, " ".join(cmd))
             lines = []
             with subprocess.Popen(
@@ -576,12 +785,11 @@ class LookupTableIDA666UDInnerXCentersStageLRObliquePairing:
                     logger.info("%s", line.rstrip("\n"))
                 returncode = proc.wait()
         finally:
-            if roots_filename is not None:
-                os.unlink(roots_filename)
+            os.unlink(roots_filename)
 
         output = "".join(lines)
         self.parent.solve_via_c_output = output
-        root_index = roots[0][0] if roots else 0
+        root_index = roots[0][0]
         for line in output.splitlines():
             if line.startswith("ROOT_INDEX "):
                 root_index = int(line.split()[1])
@@ -590,28 +798,17 @@ class LookupTableIDA666UDInnerXCentersStageLRObliquePairing:
 
         raise SolveError(f"ida_search_666_centers_stage failed with exit {returncode}\n{output}")
 
-    def solve_via_c(self) -> None:
-        _root_index, steps = self.solution_via_c()
-        for step in steps:
-            self.parent.rotate(step)
-
 
 # ==================================================
 # phase 3
-# stage the remaining LR centers via a fake 5x5x5
-# ==================================================
-
-
-# ==================================================
-# phase 4
 # stage UD left/right obliques and outer x-centers
 # ==================================================
-class LookupTable666RankedPhase4:
+class LookupTable666RankedPhase3:
     """
-    One dense pairwise ranked-cost table used by the phase-4 IDA.
+    One dense pairwise ranked-cost table used by the phase-3 IDA.
 
     Each subclass names a single table holding the exact joint distance for one
-    pair of the three phase-4 UD orbits, so its diagram and histogram below are
+    pair of the three phase-3 UD orbits, so its diagram and histogram below are
     the whole story for that table. ``LookupTableIDA666UDCentersStage`` takes the
     max over all three.
                  . . . . . .
@@ -642,7 +839,7 @@ class LookupTable666RankedPhase4:
         download_file_if_needed(self.filename)
 
 
-class LookupTable666UDLeftRightObliqueStage(LookupTable666RankedPhase4):
+class LookupTable666UDLeftRightObliqueStage(LookupTable666RankedPhase3):
     """
     Rank the UD left and right oblique coordinates.
 
@@ -693,14 +890,14 @@ class LookupTable666UDLeftRightObliqueStage(LookupTable666RankedPhase4):
     """
 
     def __init__(self, parent):
-        LookupTable666RankedPhase4.__init__(
+        LookupTable666RankedPhase3.__init__(
             self,
             parent,
             "lookup-table-6x6x6-step31-UD-left-right-oblique-centers-stage.cost-only.bin",
         )
 
 
-class LookupTable666UDLeftObliqueOuterXStage(LookupTable666RankedPhase4):
+class LookupTable666UDLeftObliqueOuterXStage(LookupTable666RankedPhase3):
     """
     Rank the UD left oblique and outer-x coordinates.
 
@@ -748,14 +945,14 @@ class LookupTable666UDLeftObliqueOuterXStage(LookupTable666RankedPhase4):
     """
 
     def __init__(self, parent):
-        LookupTable666RankedPhase4.__init__(
+        LookupTable666RankedPhase3.__init__(
             self,
             parent,
             "lookup-table-6x6x6-step32-UD-left-oblique-outer-x-centers-stage.cost-only.bin",
         )
 
 
-class LookupTable666UDRightObliqueOuterXStage(LookupTable666RankedPhase4):
+class LookupTable666UDRightObliqueOuterXStage(LookupTable666RankedPhase3):
     """
     Rank the UD right oblique and outer-x coordinates.
 
@@ -803,7 +1000,7 @@ class LookupTable666UDRightObliqueOuterXStage(LookupTable666RankedPhase4):
     """
 
     def __init__(self, parent):
-        LookupTable666RankedPhase4.__init__(
+        LookupTable666RankedPhase3.__init__(
             self,
             parent,
             "lookup-table-6x6x6-step33-UD-right-oblique-outer-x-centers-stage.cost-only.bin",
@@ -812,7 +1009,7 @@ class LookupTable666UDRightObliqueOuterXStage(LookupTable666RankedPhase4):
 
 class LookupTableIDA666UDCentersStage:
     """
-    Phase-4 IDA: stage the UD left/right obliques and outer x-centers.
+    Phase-3 IDA: stage the UD left/right obliques and outer x-centers.
 
     Component tables, each documented on its own class above:
 
@@ -826,9 +1023,9 @@ class LookupTableIDA666UDCentersStage:
     ``ida_search_666_centers_stage`` uses the max of the three as an admissible
     heuristic. Cost 0 means all three UD center orbits are staged.
 
-    ``solution_via_c`` accepts a portfolio of phase-3 roots via ``--kociemba-file``
-    and returns the root index that produced the shortest phase-4 solution, which
-    is how ``stage_LR_and_UD_centers`` picks the best phase-3/phase-4 pair. This
+    ``solution_via_c`` accepts a portfolio of phase-2 roots via ``--kociemba-file``
+    and returns the root index that produced the shortest phase-3 solution, which
+    is how ``stage_LR_and_UD_centers`` picks the best phase-2/phase-3 pair. This
     phase owns orbit-0 OLL; ``avoid_oll`` becomes the per-root parity requirement.
                  . . . . . .
                  . . U U . .
@@ -1009,7 +1206,7 @@ class LookupTableIDA666UDCentersStage:
 
 
 # ==================================================
-# phase 5
+# phase 4
 # daisy-solve all centers with three 70^5 inner-x-spine tables
 # ==================================================
 DAISY_INNER_X_SPINE_TABLES_666 = tuple(
@@ -1023,7 +1220,7 @@ DAISY_INNER_X_SPINE_TABLES_666 = tuple(
 
 class LookupTableIDA666DaisyCenters:
     """
-    Phase-5 IDA: daisy-solve every remaining center.
+    Phase-4 IDA: daisy-solve every remaining center.
 
     Three component tables, one per axis, named by
     ``DAISY_INNER_X_SPINE_TABLES_666`` and passed as
@@ -1259,6 +1456,60 @@ class RubiksCube666(RubiksCubeNNNEvenEdges):
                     return False
         return True
 
+    def stage_inner_x_centers(self) -> list:
+        """
+        Stage the inner x-centers and return the phase-2 solutions from there.
+
+        Phase 2 searches every distinct shortest phase-1 ending in one process.
+        The phase-1 solution whose ending solved phase 2 first is applied, and
+        that ending's shortest phase-2 solutions are returned for phase 3.
+        """
+        phase1_comment_start = len(self.solution)
+        if self.inner_x_centers_staged() and 1 not in self.center_solution_leads_to_oll_parity():
+            phase1_solutions = [()]
+        else:
+            phase1_solutions = self.lt_inner_x_centers_stage.solutions_via_c()
+
+        # A cube can have over 10,000 shortest solutions. Walking them in sorted
+        # order replays only the moves after the prefix shared with the previous one.
+        phase1_by_root = {}
+        seen_states = set()
+        roots = []
+        path_steps = []
+        path_states = [self.state[:]]
+        for steps in sorted(phase1_solutions):
+            common = 0
+            while common < min(len(path_steps), len(steps)) and path_steps[common] == steps[common]:
+                common += 1
+            del path_steps[common:]
+            del path_states[common + 1 :]
+            for step in steps[common:]:
+                path_states.append(rotate_666(path_states[-1], step))
+                path_steps.append(step)
+            state_key = "".join(path_states[-1][square] for square in kociemba_order_666)
+            if state_key in seen_states:
+                continue
+            seen_states.add(state_key)
+            root_index = len(roots)
+            phase1_by_root[root_index] = steps
+            roots.append((root_index, state_key))
+
+        logger.info(
+            "phase-1 portfolio has %d solutions and %d distinct phase-2 roots",
+            len(phase1_solutions),
+            len(roots),
+        )
+        root_index, phase2_solutions = self.lt_LR_centers_stage.solutions_via_c(roots)
+        phase1_steps = phase1_by_root[root_index]
+        for step in phase1_steps:
+            self.rotate(step)
+        self.print_cube_add_comment("inner x-centers staged", phase1_comment_start)
+        if not self.inner_x_centers_staged():
+            raise SolveError("phase 1 did not stage the inner x-centers")
+        if 1 in self.center_solution_leads_to_oll_parity():
+            raise SolveError("phase 1 did not clear orbit-1 OLL parity")
+        return phase2_solutions
+
     def LR_inner_x_centers_staged(self) -> bool:
         """Return whether all eight LR inner x-centers are on LR."""
         return all(
@@ -1278,28 +1529,8 @@ class RubiksCube666(RubiksCubeNNNEvenEdges):
         """Return whether the eight LR oblique pairs occupy matching slots."""
         return self.LR_oblique_pair_count() == 8
 
-    def stage_LR_inner_x_centers(self) -> None:
-        """Stage only the LR inner x-centers."""
-        if self.LR_inner_x_centers_staged():
-            return
-        self.lt_LR_inner_x_centers_stage.solve_via_c()
-        if not self.LR_inner_x_centers_staged():
-            raise SolveError("phase 1 did not stage the LR inner x-centers")
-
-    def stage_UD_inner_x_centers_and_pair_LR_obliques(self) -> None:
-        """Finish inner-x staging while pairing the LR obliques from the current state."""
-        if self.inner_x_centers_staged() and self.LR_obliques_paired():
-            return
-        self.lt_UD_inner_x_centers_stage_LR_oblique_pairing.solve_via_c()
-        if not self.inner_x_centers_staged():
-            raise SolveError("phase 2 did not finish staging the inner x-centers")
-        if not self.LR_obliques_paired():
-            raise SolveError("phase 2 did not pair the LR obliques")
-        if 1 in self.center_solution_leads_to_oll_parity():
-            raise SolveError("phase 2 did not clear orbit-1 OLL parity")
-
     def stage_inner_x_and_pair_LR_obliques(self) -> None:
-        """Search phase 2 from every distinct shortest phase-1 ending."""
+        """Low-memory phases 1 and 2: search phase 2 from every distinct shortest phase-1 ending."""
         if self.inner_x_centers_staged() and self.LR_obliques_paired():
             return
 
@@ -1345,10 +1576,7 @@ class RubiksCube666(RubiksCubeNNNEvenEdges):
             len(phase1_solutions),
             len(roots),
         )
-        root_index, phase2_steps = self.lt_UD_inner_x_centers_stage_LR_oblique_pairing.solution_via_c(
-            roots,
-            root_cap=PHASE2_ROOT_CAP_666,
-        )
+        root_index, phase2_steps = self.lt_UD_inner_x_centers_stage_LR_oblique_pairing.solution_via_c(roots)
         phase1_steps, paired = phase1_by_root[root_index]
 
         for step in phase1_steps:
@@ -1371,67 +1599,11 @@ class RubiksCube666(RubiksCubeNNNEvenEdges):
         if 1 in self.center_solution_leads_to_oll_parity():
             raise SolveError("phase 2 did not clear orbit-1 OLL parity")
 
-    def get_fake_555(self):
-        if self.fake_555 is None:
-            self.fake_555 = RubiksCube555(solved_555, "URFDLB")
-            self.fake_555.lt_init()
-            self.fake_555.enable_print_cube = False
-
-        else:
-            self.fake_555.re_init()
-        return self.fake_555
-
-    def print_edge_tuples(self):
-        edge_indexes = list(edge_orbit_0) + list(edge_orbit_1)
-        edge_indexes.sort()
-
-        for count, square_index in enumerate(edge_indexes):
-            if count % 16 == 0:
-                print("")
-
-            # Used to build edges_partner_666
-            # side = self.index_to_side[square_index]
-            # partner_index = side.get_wing_partner(square_index)
-            # print("    %d: %d," % (square_index, partner_index))
-
-            partner_index = edges_partner_666[square_index]
-            sys.stdout.write("(%d, %d), " % (square_index, partner_index))
-
-        print("")
-
-    def sanity_check(self):
-        self._sanity_check("edge-orbit-0", edge_orbit_0, 8)
-        self._sanity_check("edge-orbit-1", edge_orbit_1, 8)
-        self._sanity_check("corners", corners_666, 4)
-        self._sanity_check("left-oblique", left_oblique_edges_666, 4)
-        self._sanity_check("right-oblique", right_oblique_edges_666, 4)
-        self._sanity_check("outside x-center", outer_x_centers_666, 4)
-        self._sanity_check("inside x-center", inner_x_centers_666, 4)
-
-    def lt_init(self):
-        if self.lt_init_called:
-            return
-        self.lt_init_called = True
-
-        # phase 1 - stage LR inner x-centers
-        self.lt_LR_inner_x_centers_stage = LookupTableIDA666LRInnerXCentersStage(self)
-
-        # phase 2 - stage UD inner x-centers and pair LR obliques anywhere
-        self.lt_UD_inner_x_centers_stage_LR_oblique_pairing = LookupTableIDA666UDInnerXCentersStageLRObliquePairing(
-            self
-        )
-
-        # phase 4 - ranked UD oblique + outer-x tables to finish staging UD
-        self.lt_UD_left_right_oblique_stage = LookupTable666UDLeftRightObliqueStage(self)
-        self.lt_UD_left_oblique_outer_x_stage = LookupTable666UDLeftObliqueOuterXStage(self)
-        self.lt_UD_right_oblique_outer_x_stage = LookupTable666UDRightObliqueOuterXStage(self)
-        self.lt_UD_centers_stage = LookupTableIDA666UDCentersStage(self)
-
-        # Only orbit0 here; phase 2 owns orbit1.
-        self.lt_UD_centers_stage.avoid_oll = 0
-
-        # phase 5 - daisy-solve all centers with three overlapping 70^5 tables
-        self.lt_daisy_centers = LookupTableIDA666DaisyCenters(self)
+    def LR_centers_solutions_via_555(self) -> list:
+        """Low-memory phase 3: return 64 fake 5x5x5 solutions that stage the remaining LR centers."""
+        fake_555 = self.get_fake_555()
+        self.populate_fake_555_for_ULFRBD_solve()
+        return [steps for steps, _ in fake_555.lt_LR_centers_stage.solutions_via_c(solution_count=64)]
 
     def populate_fake_555_for_ULFRBD_solve(self):
         fake_555 = self.get_fake_555()
@@ -1479,6 +1651,76 @@ class RubiksCube666(RubiksCubeNNNEvenEdges):
             fake_555.state[22 + offset_555] = self.state[32 + offset_666]
             fake_555.state[23 + offset_555] = side_name
             fake_555.state[24 + offset_555] = self.state[35 + offset_666]
+
+    def get_fake_555(self):
+        if self.fake_555 is None:
+            self.fake_555 = RubiksCube555(solved_555, "URFDLB")
+            self.fake_555.lt_init()
+            self.fake_555.enable_print_cube = False
+
+        else:
+            self.fake_555.re_init()
+        return self.fake_555
+
+    def print_edge_tuples(self):
+        edge_indexes = list(edge_orbit_0) + list(edge_orbit_1)
+        edge_indexes.sort()
+
+        for count, square_index in enumerate(edge_indexes):
+            if count % 16 == 0:
+                print("")
+
+            # Used to build edges_partner_666
+            # side = self.index_to_side[square_index]
+            # partner_index = side.get_wing_partner(square_index)
+            # print("    %d: %d," % (square_index, partner_index))
+
+            partner_index = edges_partner_666[square_index]
+            sys.stdout.write("(%d, %d), " % (square_index, partner_index))
+
+        print("")
+
+    def sanity_check(self):
+        self._sanity_check("edge-orbit-0", edge_orbit_0, 8)
+        self._sanity_check("edge-orbit-1", edge_orbit_1, 8)
+        self._sanity_check("corners", corners_666, 4)
+        self._sanity_check("left-oblique", left_oblique_edges_666, 4)
+        self._sanity_check("right-oblique", right_oblique_edges_666, 4)
+        self._sanity_check("outside x-center", outer_x_centers_666, 4)
+        self._sanity_check("inside x-center", inner_x_centers_666, 4)
+
+    def lt_init(self):
+        if self.lt_init_called:
+            return
+        self.lt_init_called = True
+
+        self.use_lr_oblique_pair_table = use_lr_oblique_pair_table()
+        if self.use_lr_oblique_pair_table:
+            # phase 1 - stage the inner x-centers of all three axes
+            self.lt_inner_x_centers_stage = LookupTableIDA666InnerXCentersStage(self)
+
+            # phase 2 - stage the LR obliques and outer x-centers
+            self.lt_LR_centers_stage = LookupTableIDA666LRCentersStage(self)
+        else:
+            # low-memory phase 1 - stage LR inner x-centers
+            self.lt_LR_inner_x_centers_stage = LookupTableIDA666LRInnerXCentersStage(self)
+
+            # low-memory phase 2 - stage UD inner x-centers and pair LR obliques anywhere
+            self.lt_UD_inner_x_centers_stage_LR_oblique_pairing = LookupTableIDA666UDInnerXCentersStageLRObliquePairing(
+                self
+            )
+
+        # phase 3 - ranked UD oblique + outer-x tables to finish staging UD
+        self.lt_UD_left_right_oblique_stage = LookupTable666UDLeftRightObliqueStage(self)
+        self.lt_UD_left_oblique_outer_x_stage = LookupTable666UDLeftObliqueOuterXStage(self)
+        self.lt_UD_right_oblique_outer_x_stage = LookupTable666UDRightObliqueOuterXStage(self)
+        self.lt_UD_centers_stage = LookupTableIDA666UDCentersStage(self)
+
+        # Only orbit0 here; phase 1 (low-memory phase 2) owns orbit1.
+        self.lt_UD_centers_stage.avoid_oll = 0
+
+        # phase 4 - daisy-solve all centers with three overlapping 70^5 tables
+        self.lt_daisy_centers = LookupTableIDA666DaisyCenters(self)
 
     def reduced_to_555(self) -> bool:
         if not all([self.state[x] == "U" for x in (15, 16, 21, 22)]):  # Upper
@@ -1533,32 +1775,28 @@ class RubiksCube666(RubiksCubeNNNEvenEdges):
         self.lt_daisy_centers.solve_via_c()
         self.print_cube_add_comment("centers reduced to 555", comment_start)
 
-    def stage_LR_and_UD_centers(self, phase3_solution_count: int = 64) -> None:
-        """Select the phase-3 endpoint that gives the shortest ranked phase 4."""
+    def stage_LR_and_UD_centers(self, LR_solutions) -> None:
+        """Select the LR-staging solution that gives the shortest ranked UD staging (phase 3)."""
         original_state = self.state[:]
         original_solution = self.solution[:]
-        phase3_comment_start = len(self.solution)
+        LR_comment_start = len(self.solution)
 
-        fake_555 = self.get_fake_555()
-        self.populate_fake_555_for_ULFRBD_solve()
-        phase3_solutions = fake_555.lt_LR_centers_stage.solutions_via_c(solution_count=phase3_solution_count)
-
-        phase3_solution_by_root = {}
+        LR_solution_by_root = {}
         root_keys = set()
         roots = []
-        phase4_squares = (
+        phase3_squares = (
             tuple(UFBD_outer_x_centers_666) + tuple(UFBD_left_oblique_edges_666) + tuple(UFBD_right_oblique_edges_666)
         )
 
-        for phase3_solution, _ in phase3_solutions:
+        for LR_solution in LR_solutions:
             self.state = original_state[:]
             self.solution = original_solution[:]
-            for step in phase3_solution:
+            for step in LR_solution:
                 self.rotate(step)
 
             orbits_with_oll = frozenset(self.center_solution_leads_to_oll_parity())
             root_key = (
-                tuple(self.state[square] for square in phase4_squares),
+                tuple(self.state[square] for square in phase3_squares),
                 0 in orbits_with_oll,
             )
             if root_key in root_keys:
@@ -1566,42 +1804,49 @@ class RubiksCube666(RubiksCubeNNNEvenEdges):
 
             root_index = len(roots)
             root_keys.add(root_key)
-            phase3_solution_by_root[root_index] = phase3_solution
+            LR_solution_by_root[root_index] = LR_solution
             roots.append((root_index, self.get_kociemba_string(True), orbits_with_oll))
 
         logger.info(
-            "phase-3 portfolio has %d solutions and %d distinct phase-4 roots",
-            len(phase3_solutions),
+            "LR-staging portfolio has %d solutions and %d distinct phase-3 roots",
+            len(LR_solutions),
             len(roots),
         )
-        root_index, phase4_solution = self.lt_UD_centers_stage.solution_via_c(roots)
-        phase3_solution = phase3_solution_by_root[root_index]
+        root_index, phase3_solution = self.lt_UD_centers_stage.solution_via_c(roots)
+        LR_solution = LR_solution_by_root[root_index]
 
         self.state = original_state[:]
         self.solution = original_solution[:]
+        for step in LR_solution:
+            self.rotate(step)
+        self.print_cube_add_comment("LR centers staged", LR_comment_start)
+        if not self.LR_centers_staged():
+            raise SolveError("the LR-staging solution did not stage the LR centers")
+
+        phase3_comment_start = len(self.solution)
         for step in phase3_solution:
             self.rotate(step)
-        self.print_cube_add_comment("LR centers staged", phase3_comment_start)
-
-        phase4_comment_start = len(self.solution)
-        for step in phase4_solution:
-            self.rotate(step)
-        self.print_cube_add_comment("UD centers staged", phase4_comment_start)
+        self.print_cube_add_comment("UD centers staged", phase3_comment_start)
         logger.info(
-            "selected phase-3 length %d and phase-4 length %d (%d total)",
+            "selected LR-staging length %d and phase-3 length %d (%d total)",
+            len(LR_solution),
             len(phase3_solution),
-            len(phase4_solution),
-            len(phase3_solution) + len(phase4_solution),
+            len(LR_solution) + len(phase3_solution),
         )
 
     def stage_centers(self):
         """
-        Search every distinct phase-1 ending in phase 2, then stage LR and UD
-        via a phase-3/4 portfolio. If LR is already staged, only run phase 4.
+        Stage the inner x-centers, then the rest of LR, then UD. Each LR-staging
+        search runs from every distinct ending of the one before it, and phase 3
+        from every distinct LR-staging ending. If LR is already staged, only run
+        phase 3.
         """
         if not self.LR_centers_staged():
-            self.stage_inner_x_and_pair_LR_obliques()
-            self.stage_LR_and_UD_centers()
+            if self.use_lr_oblique_pair_table:
+                self.stage_LR_and_UD_centers(self.stage_inner_x_centers())
+            else:
+                self.stage_inner_x_and_pair_LR_obliques()
+                self.stage_LR_and_UD_centers(self.LR_centers_solutions_via_555())
             return
 
         if not self.UD_centers_staged():

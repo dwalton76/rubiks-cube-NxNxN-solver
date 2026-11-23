@@ -98,7 +98,7 @@ class RubiksCubeNNNEvenEdges(RubiksCube):
                 "%s: inside edges are paired (%d steps in)" % (self, self.get_solution_len_minus_rotates(self.solution))
             )
 
-    def pair_edge_orbit_via_555(self, orbit):
+    def pair_edge_orbit_via_555(self, orbit, consider_solve_333=False):
         logger.info("%s: pair_edge_orbit_via_555 for %d" % (self, orbit))
         fake_555 = self.get_fake_555()
         half_size = int(self.size / 2)
@@ -194,7 +194,7 @@ class RubiksCubeNNNEvenEdges(RubiksCube):
 
         fake_555.sanity_check()
         fake_555.enable_print_cube = True
-        fake_555.reduce_333()
+        fake_555.reduce_333(consider_solve_333=consider_solve_333)
 
         wide_str = str(orbit + 2)
         for step in fake_555.solution:
@@ -238,9 +238,11 @@ class RubiksCubeNNNEvenEdges(RubiksCube):
 
         # The inside orbit was paired above via pair_inside_edges_via_444()
         # For all of the rest work your way from inside to outside and pair
-        # them via the 5x5x5 solver.
-        for orbit in reversed(list(range(0, max_orbit - 1))):
-            self.pair_edge_orbit_via_555(orbit)
+        # them via the 5x5x5 solver. The fake 5x5x5 that pairs the last orbit has this cube's corners,
+        # centers and paired edges, so its 3x3x3 is the one solve_333 solves and it can choose by it.
+        orbits = list(reversed(range(0, max_orbit - 1)))
+        for orbit in orbits:
+            self.pair_edge_orbit_via_555(orbit, consider_solve_333=orbit == orbits[-1])
 
         self.print_cube(
             "%s: edges are paired (%d steps in)" % (self, self.get_solution_len_minus_rotates(self.solution))

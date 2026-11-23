@@ -16,6 +16,8 @@ and reuses the ranked 6x6x6 center-staging phases.
     3. Drop the middle row and column of each face to build a ``RubiksCubeNNNOdd``
        of size N-1 and ``solve()`` it. That odd cube stages its remaining
        centers via 7x7x7 orbits and pairs the rest of the wings via 5x5x5.
+       Its 3x3x3 is this cube's 3x3x3, so the fake 5x5x5 that pairs its last
+       orbit picks its phase 6 by the 3x3x3 solve, as a top-level 5x5x5 does.
 
 ``group_edges`` (on ``RubiksCubeNNNEvenEdges``) then pairs any outer wing
 orbits that the odd reduction did not already pair, again via a fake 5x5x5,

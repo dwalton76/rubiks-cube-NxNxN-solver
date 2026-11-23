@@ -1,0 +1,13 @@
+---
+description: Never write CRLF line endings; every text file in this repo uses LF
+alwaysApply: true
+---
+
+# Use LF line endings, never CRLF
+
+- Write and save every file with Unix LF (`\n`) only. Never emit `\r\n`, even on Windows.
+- Do not let the editor, a PowerShell command, or git convert a file to CRLF.
+- Check new or edited files for CR bytes. In WSL: `grep -l $'\r' <file>`. Print the type with `file <file>`; it should not mention CRLF.
+- If a file has CRLF, convert it to LF before committing or reporting it done: `sed -i 's/\r$//' <file>`.
+- Keep `.gitattributes` at `* text=auto eol=lf`, with binary exceptions for tables such as `*.bin`.
+- Reject any patch that adds `^M` in `git diff`.

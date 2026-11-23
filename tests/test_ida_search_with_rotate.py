@@ -1,13 +1,15 @@
 # standard libraries
+import io
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 # rubiks cube libraries
+import rubikscubennnsolver.RubiksCube555 as cube555
+import rubikscubennnsolver.RubiksCube666 as cube666
 from rubikscubennnsolver.RubiksCube555 import RubiksCube555, solved_555
 from rubikscubennnsolver.RubiksCube666 import (
     DAISY_INNER_X_SPINE_TABLES_666,
-    PHASE2_ROOT_CAP_666,
     RubiksCube666,
     UFBD_outer_x_centers_666,
     solved_666,
@@ -51,11 +53,63 @@ class CenterStagingTablesTest(unittest.TestCase):
         self.assertEqual(cube.lt_phase3.__class__.__name__, "LookupTableIDA555LRCenterStageEOBothOrbits")
         self.assertEqual(cube.lt_phase4.__class__.__name__, "LookupTable555Phase4")
 
-    def test_666_uses_lr_then_combined_ud_oblique_and_ranked_ud(self):
-        cube = RubiksCube666(solved_666, "URFDLB")
-        with patch("rubikscubennnsolver.LookupTable.download_file_if_needed"):
+    def lt_init_666(self, cube, use_pair_table=True):
+        with (
+            patch("rubikscubennnsolver.LookupTable.download_file_if_needed"),
+            patch("rubikscubennnsolver.RubiksCube666.download_file_if_needed"),
+            patch("rubikscubennnsolver.RubiksCube666.use_lr_oblique_pair_table", return_value=use_pair_table),
+        ):
             cube.lt_init()
 
+    def test_666_stages_inner_x_then_lr_then_ranked_ud(self):
+        cube = RubiksCube666(solved_666, "URFDLB")
+        self.lt_init_666(cube)
+
+        self.assertEqual(cube.lt_inner_x_centers_stage.__class__.__name__, "LookupTableIDA666InnerXCentersStage")
+        self.assertEqual(cube.lt_LR_centers_stage.__class__.__name__, "LookupTableIDA666LRCentersStage")
+        self.assertEqual(cube.lt_UD_centers_stage.avoid_oll, 0)
+        self.assertEqual(cube.lt_daisy_centers.__class__.__name__, "LookupTableIDA666DaisyCenters")
+        self.assertEqual(len(DAISY_INNER_X_SPINE_TABLES_666), 3)
+        self.assertIsNone(cube.lt_daisy_centers.multiplier)
+
+    def test_666_phase2_searches_every_distinct_phase1_ending(self):
+        cube = RubiksCube666(solved_666, "URFDLB")
+        self.lt_init_666(cube)
+        captured = {}
+
+        def fake_phase2(roots):
+            captured["roots"] = roots
+            return roots[1][0], [("Fw",), ("Bw",)]
+
+        with (
+            patch.object(cube, "inner_x_centers_staged", side_effect=[False, True]),
+            patch.object(cube, "center_solution_leads_to_oll_parity", return_value=[]),
+            patch.object(
+                cube.lt_inner_x_centers_stage,
+                "solutions_via_c",
+                return_value=[("Rw",), ("Rw",), ("Lw",)],
+            ),
+            patch.object(cube.lt_LR_centers_stage, "solutions_via_c", side_effect=fake_phase2),
+        ):
+            phase2_solutions = cube.stage_inner_x_centers()
+
+        expected_states = []
+        for move in ("Lw", "Rw"):
+            expected = RubiksCube666(solved_666, "URFDLB")
+            expected.rotate(move)
+            expected_states.append(expected.get_kociemba_string(True))
+        self.assertEqual(captured["roots"], [(0, expected_states[0]), (1, expected_states[1])])
+        self.assertEqual(phase2_solutions, [("Fw",), ("Bw",)])
+        self.assertEqual(cube.solution[0], "Rw")
+        self.assertTrue(any(step.startswith("COMMENT_inner_x_centers_staged_") for step in cube.solution))
+        self.assertEqual(cube.get_kociemba_string(True), expected_states[1])
+
+    def test_666_low_memory_stages_lr_inner_x_then_pairs_lr_obliques(self):
+        cube = RubiksCube666(solved_666, "URFDLB")
+        self.lt_init_666(cube, use_pair_table=False)
+
+        self.assertFalse(hasattr(cube, "lt_inner_x_centers_stage"))
+        self.assertFalse(hasattr(cube, "lt_LR_centers_stage"))
         self.assertEqual(
             cube.lt_LR_inner_x_centers_stage.__class__.__name__,
             "LookupTableIDA666LRInnerXCentersStage",
@@ -66,24 +120,19 @@ class CenterStagingTablesTest(unittest.TestCase):
         )
         self.assertEqual(cube.lt_UD_centers_stage.avoid_oll, 0)
         self.assertEqual(cube.lt_daisy_centers.__class__.__name__, "LookupTableIDA666DaisyCenters")
-        self.assertEqual(len(DAISY_INNER_X_SPINE_TABLES_666), 3)
-        self.assertIsNone(cube.lt_daisy_centers.multiplier)
 
-    def test_666_phase2_searches_every_distinct_phase1_ending(self):
+    def test_666_low_memory_phase2_searches_every_distinct_phase1_ending(self):
         cube = RubiksCube666(solved_666, "URFDLB")
-        with patch("rubikscubennnsolver.LookupTable.download_file_if_needed"):
-            cube.lt_init()
-
+        self.lt_init_666(cube, use_pair_table=False)
         captured = {}
         finished = {"value": False}
 
         def phase2_is_done():
             return finished["value"]
 
-        def fake_phase2(roots, root_cap=None):
+        def fake_phase2(roots):
             captured["roots"] = roots
             captured["states"] = [root[1] for root in roots]
-            captured["root_cap"] = root_cap
             finished["value"] = True
             chosen_index = roots[1][0]
             captured["chosen"] = ("Rw",) if chosen_index == 0 else ("Lw",)
@@ -108,7 +157,6 @@ class CenterStagingTablesTest(unittest.TestCase):
             cube.stage_inner_x_and_pair_LR_obliques()
 
         self.assertEqual(len(captured["roots"]), 2)
-        self.assertEqual(captured["root_cap"], PHASE2_ROOT_CAP_666)
         self.assertEqual(len(set(captured["states"])), 2)
         self.assertEqual([root[2] for root in captured["roots"]], [frozenset(), frozenset()])
         self.assertGreaterEqual(captured["roots"][0][3], captured["roots"][1][3])
@@ -117,15 +165,96 @@ class CenterStagingTablesTest(unittest.TestCase):
         self.assertTrue(any(step.startswith("COMMENT_LR_inner_x_centers_staged_") for step in cube.solution))
         self.assertTrue(any("LR_oblique_edges_paired_" in step for step in cube.solution))
 
+    def test_666_stage_centers_follows_the_lt_init_choice(self):
+        for use_pair_table, expected in (
+            (True, ["inner x", ("P2",)]),
+            (False, ["inner x and LR obliques", "fake 555", ("F3",)]),
+        ):
+            with self.subTest(use_pair_table=use_pair_table):
+                cube = RubiksCube666(solved_666, "URFDLB")
+                self.lt_init_666(cube, use_pair_table)
+                events = []
+                with (
+                    patch.object(cube, "LR_centers_staged", return_value=False),
+                    patch.object(
+                        cube, "stage_inner_x_centers", side_effect=lambda: events.append("inner x") or [("P2",)]
+                    ),
+                    patch.object(
+                        cube,
+                        "stage_inner_x_and_pair_LR_obliques",
+                        side_effect=lambda: events.append("inner x and LR obliques"),
+                    ),
+                    patch.object(
+                        cube, "LR_centers_solutions_via_555", side_effect=lambda: events.append("fake 555") or [("F3",)]
+                    ),
+                    patch.object(
+                        cube, "stage_LR_and_UD_centers", side_effect=lambda solutions: events.extend(solutions)
+                    ),
+                ):
+                    cube.stage_centers()
+                self.assertEqual(events, expected)
+
+    def test_666_low_memory_phase3_returns_64_fake_555_solutions(self):
+        cube = RubiksCube666(solved_666, "URFDLB")
+
+        class FakeLRCentersStage:
+            def solutions_via_c(self, solution_count):
+                self.solution_count = solution_count
+                return [(("A",), ()), (("B",), ())]
+
+        class Fake555:
+            lt_LR_centers_stage = FakeLRCentersStage()
+
+        with (
+            patch.object(cube, "get_fake_555", return_value=Fake555()),
+            patch.object(cube, "populate_fake_555_for_ULFRBD_solve"),
+        ):
+            self.assertEqual(cube.LR_centers_solutions_via_555(), [("A",), ("B",)])
+        self.assertEqual(Fake555.lt_LR_centers_stage.solution_count, 64)
+
     def test_666_has_no_eo_phase_of_its_own(self):
         """The fake 4x4x4 that pairs the inside wings EOes them along the way."""
         cube = RubiksCube666(solved_666, "URFDLB")
-        with patch("rubikscubennnsolver.LookupTable.download_file_if_needed"):
-            cube.lt_init()
+        self.lt_init_666(cube)
 
         self.assertFalse(hasattr(cube, "lt_EO_inside_wings"))
         self.assertFalse(hasattr(cube, "lt_LR_highlow_edges"))
         self.assertFalse(hasattr(cube, "lt_UD_solve_inner_x_centers_and_oblique_edges"))
+
+    def group_edges_calls(self, cube):
+        calls = []
+        with (
+            patch.object(
+                cube,
+                "pair_edge_orbit_via_555",
+                side_effect=lambda orbit, consider_solve_333: calls.append((orbit, consider_solve_333)),
+            ),
+            patch.object(cube, "print_cube"),
+        ):
+            cube.group_edges()
+        return calls
+
+    def test_666_outer_wings_are_paired_by_their_3x3x3(self):
+        self.assertEqual(self.group_edges_calls(RubiksCube666(solved_666, "URFDLB")), [(0, True)])
+
+    def test_777_pairs_only_its_last_orbit_by_its_3x3x3(self):
+        self.assertEqual(self.group_edges_calls(RubiksCube777(solved_777, "URFDLB")), [(1, False), (0, True)])
+
+    def test_999_pairs_only_its_last_orbit_by_its_3x3x3(self):
+        self.assertEqual(
+            self.group_edges_calls(RubiksCubeNNNOdd(solved_999, "URFDLB")), [(2, False), (1, False), (0, True)]
+        )
+
+    def test_even_and_odd_cubes_pass_the_3x3x3_choice_to_the_fake_555(self):
+        for cube in (RubiksCube666(solved_666, "URFDLB"), RubiksCube777(solved_777, "URFDLB")):
+            with self.subTest(cube=cube.size):
+                fake_555 = RubiksCube555(solved_555, "URFDLB")
+                with (
+                    patch.object(cube, "get_fake_555", return_value=fake_555),
+                    patch.object(fake_555, "reduce_333") as reduce_333,
+                ):
+                    cube.pair_edge_orbit_via_555(0, consider_solve_333=True)
+                reduce_333.assert_called_once_with(consider_solve_333=True)
 
     def test_even_plus_sign_daisy_solves_every_center_orbit(self):
         events = []
@@ -957,21 +1086,181 @@ class CenterStagingTablesTest(unittest.TestCase):
 
 
 class PhaseOnePortfolioTest(unittest.TestCase):
+    class FakeStage:
+        def __init__(self, parent):
+            self.parent = parent
+
+        def solutions_via_c(self, solution_count):
+            self.parent.calls += 1
+            self.parent.solution_counts.append(solution_count)
+            return [(self.parent.phase1_steps, (None,) * 5)]
+
+    class FakeCube:
+        def __init__(self, staged=False, oll=False, phase1_steps=("Uw",)):
+            self.state = ["staged" if staged else "open"]
+            self.solution = []
+            self.calls = 0
+            self.solution_counts = []
+            self.phase1_steps = phase1_steps
+            self.oll = oll
+            self.comments = []
+            self.lt_centers_stage = PhaseOnePortfolioTest.FakeStage(self)
+
+        def rotate_U_to_U(self):
+            pass
+
+        def rotate_F_to_F(self):
+            pass
+
+        def centers_staged(self):
+            return self.state[0] == "staged"
+
+        def center_solution_leads_to_oll_parity(self):
+            return [0] if self.oll else []
+
+        def rotate(self, move):
+            self.solution.append(move)
+            if move == "Uw":
+                self.state[0] = "staged"
+                self.oll = False
+
+        def print_cube_add_comment(self, comment, start):
+            self.comments.append((comment, start))
+
+        stage_centers_joint = RubiksCube555.stage_centers_joint
+        _best_phase1_ending = RubiksCube555._best_phase1_ending
+
+    def setUp(self):
+        joint = patch("rubikscubennnsolver.RubiksCube555.use_joint_centers_stage", return_value=True)
+        joint.start()
+        self.addCleanup(joint.stop)
+
+    def test_stages_centers_in_one_search(self):
+        cube = self.FakeCube()
+
+        RubiksCube555.group_centers_phase1_and_2(cube)
+
+        self.assertEqual(cube.calls, 2)
+        self.assertEqual(cube.solution_counts, [1, cube555.PHASE1_SOLUTION_COUNT])
+        self.assertEqual(cube555.PHASE1_SOLUTION_COUNT, 16)
+        self.assertEqual(cube.solution, ["Uw"])
+        self.assertEqual(cube.comments, [("Phase 1: centers staged", 0)])
+
+    def test_collects_many_solutions_when_the_shortest_is_at_the_portfolio_limit(self):
+        limit = cube555.PHASE1_PORTFOLIO_MAX_MOVES
+        cube = self.FakeCube(phase1_steps=("R",) * (limit - 1) + ("Uw",))
+
+        RubiksCube555.group_centers_phase1_and_2(cube)
+
+        self.assertEqual(cube.solution_counts, [1, cube555.PHASE1_SOLUTION_COUNT])
+        self.assertEqual(cube.solution, ["R"] * (limit - 1) + ["Uw"])
+
+    def test_keeps_the_single_solution_just_past_the_portfolio_limit(self):
+        limit = cube555.PHASE1_PORTFOLIO_MAX_MOVES
+        cube = self.FakeCube(phase1_steps=("R",) * limit + ("Uw",))
+
+        RubiksCube555.group_centers_phase1_and_2(cube)
+
+        self.assertEqual(cube.calls, 1)
+        self.assertEqual(cube.solution_counts, [1])
+        self.assertEqual(cube.solution, ["R"] * limit + ["Uw"])
+        self.assertEqual(cube.comments, [("Phase 1: centers staged", 0)])
+
+    def test_skips_search_when_centers_are_staged_without_oll(self):
+        cube = self.FakeCube(staged=True)
+
+        RubiksCube555.group_centers_phase1_and_2(cube)
+
+        self.assertEqual(cube.calls, 0)
+        self.assertEqual(cube.solution, [])
+
+    def test_searches_when_staged_centers_still_have_oll(self):
+        cube = self.FakeCube(staged=True, oll=True)
+
+        RubiksCube555.group_centers_phase1_and_2(cube)
+
+        self.assertEqual(cube.calls, 2)
+        self.assertEqual(cube.solution, ["Uw"])
+
+
+class PhaseOneBestEndingTest(unittest.TestCase):
+    """Phase 1 keeps the shortest solution whose ending has the cheapest phase 3."""
+
+    class FakeCube:
+        # ending -> (phase-3 solution length, phase-4 lower bound); "D" has only odd endpoints
+        scores = {"A": (9, 1), "B": (8, 3), "C": (8, 2), "D": (7, 0)}
+
+        def __init__(self):
+            self.state = ["root"]
+            self.solution = []
+            self.phase3_calls = []
+
+        def rotate(self, move):
+            self.state = [move]
+            self.solution.append(move)
+
+        def _phase3_solutions(self):
+            ending = self.state[0]
+            self.phase3_calls.append(ending)
+            return None, [("m",) * self.scores[ending][0]] * 2
+
+        def _apply_phase3_solution(self, _solution, _wing_strs, pre_state, _pre_solution):
+            self.state = [pre_state[0] + "-eo"]
+
+        def edge_swaps_odd(self, *_args):
+            return self.state[0].startswith("D")
+
+        def _min_phase4_distance(self):
+            return self.scores[self.state[0][0]][1]
+
+        _best_phase1_ending = RubiksCube555._best_phase1_ending
+
+    def test_keeps_the_ending_with_the_shortest_phase3_then_the_best_phase4_bound(self):
+        cube = self.FakeCube()
+        solutions = [
+            (("A",), None),
+            (("B",), None),
+            (("B",), None),
+            (("C",), None),
+            (("D",), None),
+        ]
+
+        steps = cube._best_phase1_ending(solutions)
+
+        self.assertEqual(steps, ("C",))
+        # the repeated ending is only searched once
+        self.assertEqual(cube.phase3_calls, ["A", "B", "C", "D"])
+        self.assertEqual(cube.state, ["root"])
+        self.assertEqual(cube.solution, [])
+
+    def test_a_single_solution_skips_the_phase3_search(self):
+        cube = self.FakeCube()
+
+        self.assertEqual(cube._best_phase1_ending([(("A",), None)]), ("A",))
+        self.assertEqual(cube.phase3_calls, [])
+
+    def test_falls_back_to_the_first_solution_when_no_ending_is_even(self):
+        cube = self.FakeCube()
+        cube.scores = {"D": (7, 0)}
+
+        self.assertEqual(cube._best_phase1_ending([(("D",), None), (("D",), None)]), ("D",))
+
+
+class PhaseOneLRThenFBPortfolioTest(unittest.TestCase):
+    """Without the joint table, a machine too small to build it stages LR, then FB."""
+
     class FakePruneTable:
         def __init__(self, parent, coordinate):
             self.parent = parent
             self.coordinate = coordinate
 
-        def state_index(self):
+        def rank(self):
             roots = {
                 "A": (10, 20),
                 "B": (11, 21),
                 "C": (11, 21),
             }
             return roots[self.parent.state[0]][self.coordinate]
-
-        def rank(self):
-            return self.state_index()
 
     class FakePhaseOne:
         def solutions_via_c(self, solution_count):
@@ -986,8 +1275,8 @@ class PhaseOnePortfolioTest(unittest.TestCase):
         def __init__(self, parent):
             self.parent = parent
             self.prune_tables = [
-                PhaseOnePortfolioTest.FakePruneTable(parent, 0),
-                PhaseOnePortfolioTest.FakePruneTable(parent, 1),
+                PhaseOneLRThenFBPortfolioTest.FakePruneTable(parent, 0),
+                PhaseOneLRThenFBPortfolioTest.FakePruneTable(parent, 1),
             ]
             self.calls = []
 
@@ -1003,8 +1292,8 @@ class PhaseOnePortfolioTest(unittest.TestCase):
         def __init__(self):
             self.state = ["root"]
             self.solution = []
-            self.lt_LR_centers_stage = PhaseOnePortfolioTest.FakePhaseOne()
-            self.lt_FB_centers_stage = PhaseOnePortfolioTest.FakePhaseTwo(self)
+            self.lt_LR_centers_stage = PhaseOneLRThenFBPortfolioTest.FakePhaseOne()
+            self.lt_FB_centers_stage = PhaseOneLRThenFBPortfolioTest.FakePhaseTwo(self)
 
         def rotate_U_to_U(self):
             pass
@@ -1034,10 +1323,13 @@ class PhaseOnePortfolioTest(unittest.TestCase):
         def print_cube_add_comment(self, comment, start):
             pass
 
+        stage_centers_LR_then_FB = RubiksCube555.stage_centers_LR_then_FB
+
     def test_portfolio_deduplicates_roots_groups_parity_and_picks_shortest_phase_two(self):
         cube = self.FakeCube()
 
-        RubiksCube555.group_centers_phase1_and_2(cube)
+        with patch("rubikscubennnsolver.RubiksCube555.use_joint_centers_stage", return_value=False):
+            RubiksCube555.group_centers_phase1_and_2(cube)
 
         self.assertEqual(cube.solution, ["B", "PB1", "PB2"])
         self.assertEqual(
@@ -1047,6 +1339,95 @@ class PhaseOnePortfolioTest(unittest.TestCase):
                 (False, ((11, 21),)),
             },
         )
+
+
+class JointCentersStageChoiceTest(unittest.TestCase):
+    """The joint table needs RAM to hold it; a missing table is built only where it can be."""
+
+    def choose(self, present, available):
+        with (
+            patch("rubikscubennnsolver.RubiksCube555.os.path.exists", return_value=present),
+            patch("rubikscubennnsolver.RubiksCube555.available_ram_bytes", return_value=available),
+        ):
+            return cube555.use_joint_centers_stage()
+
+    def test_present_table_is_used_when_it_fits(self):
+        self.assertTrue(self.choose(True, cube555.PHASE12_LR_JOINT_RAM_BYTES))
+        self.assertTrue(self.choose(True, None))
+
+    def test_present_table_is_skipped_when_it_does_not_fit(self):
+        with self.assertLogs(cube555.logger, level="WARNING") as logs:
+            self.assertFalse(self.choose(True, cube555.PHASE12_LR_JOINT_RAM_BYTES - 1))
+        self.assertIn("needed to hold", logs.output[0])
+
+    def test_missing_table_on_a_big_machine_exits_with_the_make_target(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                self.choose(False, cube555.PHASE12_LR_JOINT_BUILD_RAM_BYTES)
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("make 555-lr-joint", stderr.getvalue())
+        self.assertIn("36 GB", stderr.getvalue())
+
+    def test_missing_table_on_a_small_machine_stages_lr_then_fb(self):
+        with self.assertLogs(cube555.logger, level="WARNING"):
+            self.assertFalse(self.choose(False, cube555.PHASE12_LR_JOINT_BUILD_RAM_BYTES - 1))
+
+    def test_unknown_ram_stages_lr_then_fb(self):
+        with self.assertLogs(cube555.logger, level="WARNING"):
+            self.assertFalse(self.choose(False, None))
+
+    def test_available_ram_reads_memavailable(self):
+        meminfo = "MemTotal:       65000000 kB\nMemAvailable:   40000000 kB\n"
+        with patch("builtins.open", mock_open(read_data=meminfo)):
+            self.assertEqual(cube555.available_ram_bytes(), 40000000 * 1024)
+        with patch("builtins.open", side_effect=OSError):
+            self.assertIsNone(cube555.available_ram_bytes())
+
+    def test_max_ram_caps_available_ram(self):
+        meminfo = "MemTotal:       65000000 kB\nMemAvailable:   40000000 kB\n"
+        with patch.object(cube555, "max_ram_bytes", 8 * 10**9):
+            with patch("builtins.open", mock_open(read_data=meminfo)):
+                self.assertEqual(cube555.available_ram_bytes(), 8 * 10**9)
+            with patch("builtins.open", side_effect=OSError):
+                self.assertEqual(cube555.available_ram_bytes(), 8 * 10**9)
+        with patch.object(cube555, "max_ram_bytes", 100 * 10**9):
+            with patch("builtins.open", mock_open(read_data=meminfo)):
+                self.assertEqual(cube555.available_ram_bytes(), 40000000 * 1024)
+
+
+class LRObliquePairTableChoiceTest(unittest.TestCase):
+    """The 6x6x6 pair table needs RAM to hold it; a missing table is built only where it can be."""
+
+    def choose(self, present, available):
+        with (
+            patch("rubikscubennnsolver.RubiksCube666.os.path.exists", return_value=present),
+            patch("rubikscubennnsolver.RubiksCube666.available_ram_bytes", return_value=available),
+        ):
+            return cube666.use_lr_oblique_pair_table()
+
+    def test_present_table_is_used_when_it_fits(self):
+        self.assertTrue(self.choose(True, cube666.LR_OBLIQUE_PAIR_RAM_BYTES_666))
+        self.assertTrue(self.choose(True, None))
+
+    def test_present_table_that_does_not_fit_uses_the_low_memory_phases(self):
+        with self.assertLogs(cube666.logger, level="WARNING") as logs:
+            self.assertFalse(self.choose(True, cube666.LR_OBLIQUE_PAIR_RAM_BYTES_666 - 1))
+        self.assertIn("needed to hold", logs.output[0])
+
+    def test_missing_table_on_a_big_machine_exits_with_the_make_target(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                self.choose(False, cube666.LR_OBLIQUE_PAIR_BUILD_RAM_BYTES_666)
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("make 666-lr-oblique-pair", stderr.getvalue())
+        self.assertIn("36 GB", stderr.getvalue())
+
+    def test_missing_table_on_a_machine_that_cannot_build_it_uses_the_low_memory_phases(self):
+        for available in (cube666.LR_OBLIQUE_PAIR_BUILD_RAM_BYTES_666 - 1, None):
+            with self.subTest(available=available):
+                with self.assertLogs(cube666.logger, level="WARNING") as logs:
+                    self.assertFalse(self.choose(False, available))
+                self.assertIn("needed to build it", logs.output[0])
 
 
 class PhaseOne444Test(unittest.TestCase):
@@ -1086,10 +1467,11 @@ class InnerXFake444MappingTest(unittest.TestCase):
                     [moved_666[square] for square in inner_x_centers_666],
                 )
 
-    def test_phase_two_goal_helpers_recognize_solved_cube(self):
+    def test_phase_one_and_two_goal_helpers_recognize_solved_cube(self):
         cube = RubiksCube666(solved_666, "URFDLB")
-        self.assertTrue(cube.LR_inner_x_centers_staged())
         self.assertTrue(cube.inner_x_centers_staged())
+        self.assertTrue(cube.LR_centers_staged())
+        self.assertTrue(cube.LR_inner_x_centers_staged())
         self.assertTrue(cube.LR_obliques_paired())
 
 
@@ -1100,8 +1482,11 @@ class PhaseTwo444Test(unittest.TestCase):
             self.solution = []
             self.solve_via_c_output = ""
 
-        def get_kociemba_string(self, _all_squares):
-            return "U" * 96
+        def get_kociemba_string(self, all_squares):
+            if all_squares:
+                return "U" * 96
+            # the reduced 3x3x3 is keyed by the reduction's moves, or by ``same_333`` when listed there
+            return self.same_333.get(self.state[0], self.state[0])
 
         def rotate(self, move):
             self.solution.append(move)
@@ -1113,53 +1498,156 @@ class PhaseTwo444Test(unittest.TestCase):
         def edge_solution_leads_to_pll_parity(self):
             return self.state[0] == "A B"
 
+        def solve_333(self, log_cube):
+            # the 3x3x3 solve that follows each reduction, keyed by the reduction's moves; with
+            # log_cube=False the real solve_333 adds no comment step
+            assert not log_cube
+            self.solution.extend(["x"] * self.solve_333_lengths[self.state[0]])
+
         def print_cube_add_comment(self, comment, start):
             self.solution.append(f"COMMENT_{comment}")
 
-    def test_fake_444_phase2_requests_one_pll_free_solution(self):
+    class FakeProc:
+        def __init__(self, lines):
+            self.stdout = iter(lines)
+            self.terminated = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self):
+            return 0
+
+    def run_phase2(self, lines, consider_solve_333, solve_333_lengths=None, same_333=None):
         from rubikscubennnsolver.RubiksCube444 import RubiksCube444
 
         cube = self.FakeCube()
-
-        class FakeProc:
-            def __init__(self):
-                self.stdout = iter(["SOLUTION (3 steps): C D E\n"])
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-            def terminate(self):
-                pass
-
-            def wait(self):
-                return 0
-
+        cube.solve_333_lengths = solve_333_lengths or {}
+        cube.same_333 = same_333 or {}
+        proc = self.FakeProc(lines)
         with (
             patch("rubikscubennnsolver.RubiksCube444.download_file_if_needed"),
-            patch("rubikscubennnsolver.RubiksCube444.subprocess.Popen", return_value=FakeProc()) as popen,
+            patch("rubikscubennnsolver.RubiksCube444.subprocess.Popen", return_value=proc) as popen,
         ):
-            RubiksCube444.phase2(cube, consider_solve_333=False)
+            RubiksCube444.phase2(cube, consider_solve_333=consider_solve_333)
+        return cube, proc, popen.call_args.args[0]
 
-        command = popen.call_args.args[0]
+    def test_fake_444_phase2_requests_one_pll_free_solution(self):
+        cube, _proc, command = self.run_phase2(["SOLUTION (3 steps): C D E\n"], consider_solve_333=False)
+
         self.assertIn("--avoid-pll", command)
         self.assertNotIn("--solution-count", command)
         self.assertEqual(cube.solution, ["C", "D", "E", "COMMENT_all edges paired, centers solved"])
 
+    def test_scoring_asks_for_every_pll_free_solution_at_the_shortest_and_some_longer_lengths(self):
+        from rubikscubennnsolver.RubiksCube444 import PHASE2_EXTRA_LENGTHS
 
-class PhaseThreePortfolioTest(unittest.TestCase):
+        _cube, _proc, command = self.run_phase2(
+            ["SOLUTION (3 steps): C D E\n"], consider_solve_333=True, solve_333_lengths={"C D E": 30}
+        )
+
+        self.assertIn("--avoid-pll", command)
+        self.assertEqual(command[command.index("--solution-count") + 1], "0")
+        self.assertGreater(PHASE2_EXTRA_LENGTHS, 0)
+        self.assertEqual(command[command.index("--extra-thresholds") + 1], str(PHASE2_EXTRA_LENGTHS))
+
+    def test_scoring_without_extra_lengths_stays_at_the_shortest_length(self):
+        with patch("rubikscubennnsolver.RubiksCube444.PHASE2_EXTRA_LENGTHS", 0):
+            _cube, _proc, command = self.run_phase2(
+                ["SOLUTION (3 steps): C D E\n"], consider_solve_333=True, solve_333_lengths={"C D E": 30}
+            )
+
+        self.assertNotIn("--extra-thresholds", command)
+
+    def test_not_scoring_never_asks_for_longer_lengths(self):
+        _cube, _proc, command = self.run_phase2(["SOLUTION (3 steps): C D E\n"], consider_solve_333=False)
+
+        self.assertNotIn("--extra-thresholds", command)
+
+    def test_scoring_keeps_the_lowest_total_and_stops_at_a_good_enough_solve(self):
+        from rubikscubennnsolver.RubiksCube444 import SOLVE_333_GOOD_ENOUGH
+
+        # "A B" has PLL parity and is skipped. Totals: 3 + good + 7, 3 + good + 1 (new min), 2 + good (good enough).
+        cube, proc, _command = self.run_phase2(
+            [
+                "SOLUTION (2 steps): A B\n",
+                "SOLUTION (3 steps): C D E\n",
+                "SOLUTION (3 steps): F G H\n",
+                "SOLUTION (2 steps): I J\n",
+                "SOLUTION (2 steps): K L\n",
+            ],
+            consider_solve_333=True,
+            solve_333_lengths={
+                "C D E": SOLVE_333_GOOD_ENOUGH + 7,
+                "F G H": SOLVE_333_GOOD_ENOUGH + 1,
+                "I J": SOLVE_333_GOOD_ENOUGH,
+            },
+        )
+
+        self.assertEqual(cube.solution, ["I", "J", "COMMENT_all edges paired, centers solved"])
+        self.assertTrue(proc.terminated)
+
+    def test_scoring_stops_after_the_evaluation_limit(self):
+        from rubikscubennnsolver.RubiksCube444 import SOLVE_333_GOOD_ENOUGH
+
+        too_long = SOLVE_333_GOOD_ENOUGH + 10
+        with patch("rubikscubennnsolver.RubiksCube444.PHASE2_SOLUTIONS_TO_EVALUATE", 2):
+            cube, proc, _command = self.run_phase2(
+                [
+                    "SOLUTION (3 steps): C D E\n",
+                    "SOLUTION (2 steps): F G\n",
+                    "SOLUTION (1 steps): H\n",
+                ],
+                consider_solve_333=True,
+                solve_333_lengths={"C D E": too_long, "F G": too_long, "H": 0},
+            )
+
+        # the third solution would have been the shortest, but only two are scored
+        self.assertEqual(cube.solution, ["F", "G", "COMMENT_all edges paired, centers solved"])
+        self.assertTrue(proc.terminated)
+
+    def test_scoring_scores_each_distinct_3x3x3_once_and_does_not_count_repeats(self):
+        from rubikscubennnsolver.RubiksCube444 import SOLVE_333_GOOD_ENOUGH
+
+        too_long = SOLVE_333_GOOD_ENOUGH + 10
+        # "F G" reaches the same 3x3x3 as "C D E": it has no entry in solve_333_lengths, so scoring it
+        # would raise KeyError. It must not use up one of the two evaluations either.
+        with patch("rubikscubennnsolver.RubiksCube444.PHASE2_SOLUTIONS_TO_EVALUATE", 2):
+            cube, _proc, _command = self.run_phase2(
+                [
+                    "SOLUTION (3 steps): C D E\n",
+                    "SOLUTION (2 steps): F G\n",
+                    "SOLUTION (2 steps): H I\n",
+                    "SOLUTION (1 steps): J\n",
+                ],
+                consider_solve_333=True,
+                solve_333_lengths={"C D E": too_long, "H I": too_long - 5, "J": 0},
+                same_333={"F G": "C D E"},
+            )
+
+        self.assertEqual(cube.solution, ["H", "I", "COMMENT_all edges paired, centers solved"])
+
+    def test_scoring_counts_every_3x3x3_move_and_stops_only_at_the_good_enough_length(self):
+        from rubikscubennnsolver.RubiksCube444 import SOLVE_333_GOOD_ENOUGH
+
+        # one move over the limit must not stop the search, so the shorter total after it is found
+        cube, _proc, _command = self.run_phase2(
+            ["SOLUTION (3 steps): C D E\n", "SOLUTION (2 steps): F G\n"],
+            consider_solve_333=True,
+            solve_333_lengths={"C D E": SOLVE_333_GOOD_ENOUGH + 1, "F G": SOLVE_333_GOOD_ENOUGH + 1},
+        )
+
+        self.assertEqual(cube.solution, ["F", "G", "COMMENT_all edges paired, centers solved"])
+
+
+class PhaseTwoPortfolioTest(unittest.TestCase):
     class FakePhaseThree:
-        def solutions_via_c(self, solution_count):
-            assert solution_count == 64
-            return [(("A",), ()), (("B",), ()), (("C",), ())]
-
-    class Fake555:
-        def __init__(self):
-            self.lt_LR_centers_stage = PhaseThreePortfolioTest.FakePhaseThree()
-
-    class FakePhaseFour:
         def __init__(self):
             self.roots = None
 
@@ -1171,14 +1659,10 @@ class PhaseThreePortfolioTest(unittest.TestCase):
         def __init__(self):
             self.state = ["x"] * 217
             self.solution = []
-            self.fake_555 = PhaseThreePortfolioTest.Fake555()
-            self.lt_UD_centers_stage = PhaseThreePortfolioTest.FakePhaseFour()
+            self.lt_UD_centers_stage = PhaseTwoPortfolioTest.FakePhaseThree()
 
-        def get_fake_555(self):
-            return self.fake_555
-
-        def populate_fake_555_for_ULFRBD_solve(self):
-            pass
+        def LR_centers_staged(self):
+            return True
 
         def rotate(self, move):
             self.solution.append(move)
@@ -1196,10 +1680,10 @@ class PhaseThreePortfolioTest(unittest.TestCase):
         def print_cube_add_comment(self, _comment, _start):
             pass
 
-    def test_phase_three_portfolio_deduplicates_roots_and_applies_selected_prefix(self):
+    def test_phase_two_portfolio_deduplicates_roots_and_applies_selected_prefix(self):
         cube = self.FakeCube()
 
-        RubiksCube666.stage_LR_and_UD_centers(cube)
+        RubiksCube666.stage_LR_and_UD_centers(cube, [("A",), ("B",), ("C",)])
 
         self.assertEqual(cube.solution, ["B", "P1", "P2"])
         self.assertEqual(

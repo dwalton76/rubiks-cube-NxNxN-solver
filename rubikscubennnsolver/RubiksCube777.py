@@ -4,7 +4,9 @@
 A 7x7x7 has 25 centers per face (t-centers, x-centers, and three orbits of
 oblique edges) plus three orbits of wings. ``reduce_555`` stages and
 daisy-solves the centers. ``group_edges`` (via the 5x5x5 solver) then pairs
-the wings and ``solve_333`` finishes the cube. Phase 1 is a fake 5x5x5
+the wings and ``solve_333`` finishes the cube. The fake 5x5x5 that pairs the
+last wing orbit leaves this cube's 3x3x3, so it picks its phase 6 by the
+3x3x3 solve as a top-level 5x5x5 does. Phase 1 is a fake 5x5x5
 center stage. The other phases are IDA searches.
 
 Phase 1 - stage LR inner centers

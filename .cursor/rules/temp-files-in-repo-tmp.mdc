@@ -1,0 +1,14 @@
+---
+description: Put scratch and temporary files in the repo's tmp/ directory, never in the workspace root or home directory
+alwaysApply: true
+---
+
+# Temporary files go in `tmp/`
+
+Any file you create only for a step (scripts, logs, benchmark output, JSON dumps, cube-state scratch, search roots) goes in `tmp/` at the repo root. Do not create it in the workspace root, in `utils/`, in `tests/`, or in the home directory.
+
+- Use `tmp/<name>` as a repo-relative path, for example `tmp/joint1.py` and `tmp/bench12.out`.
+- Create `tmp/` first if it is missing. Do not ask for permission to create files there.
+- Scripts that run through WSL should reference the same path, `./tmp/...`, from the repo root. The Windows path `z:\...` and `/home/dwalton/rubiks-cube/...` in WSL are the same directory.
+- Delete your scratch files in `tmp/` when the task is done, unless the user asks to keep them.
+- Deliverables such as new tests, utilities, and docs are not temporary files. Put them where they belong in the repo.

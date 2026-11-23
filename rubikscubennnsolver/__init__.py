@@ -21,6 +21,10 @@ if sys.version_info < (3, 6):
 logger = logging.getLogger(__name__)
 
 HTML_DIRECTORY = "/tmp/rubiks-cube-NxNxN-solver/"
+
+# The 16 basic ANSI colors have no orange, and 90 is gray, so L and D use 256-color codes.
+ANSI_ORANGE = "38;5;208"
+ANSI_YELLOW = "38;5;226"
 HTML_FILENAME = os.path.join(HTML_DIRECTORY, "index.html")
 
 # standardize wing string naming convention
@@ -537,11 +541,11 @@ class RubiksCube(object):
                     self.color_map_html[side_name] = (22, 57, 103)
 
                 elif color == "OR":
-                    self.color_map[side_name] = 90
+                    self.color_map[side_name] = ANSI_ORANGE
                     self.color_map_html[side_name] = (148, 53, 9)
 
                 elif color == "Ye":
-                    self.color_map[side_name] = 93
+                    self.color_map[side_name] = ANSI_YELLOW
                     self.color_map_html[side_name] = (210, 208, 2)
 
                 else:
@@ -549,7 +553,14 @@ class RubiksCube(object):
 
         else:
             # Match the colors on alg.cubing.net to make life easier
-            self.color_map = {"U": 97, "L": 90, "F": 92, "R": 91, "B": 94, "D": 93}  # Wh  # Or  # Gr  # Rd  # Bu  # Ye
+            self.color_map = {
+                "U": 97,  # Wh
+                "L": ANSI_ORANGE,  # Or
+                "F": 92,  # Gr
+                "R": 91,  # Rd
+                "B": 94,  # Bu
+                "D": ANSI_YELLOW,  # Ye
+            }
 
             self.color_map_html = {
                 "U": (235, 254, 250),  # Wh
@@ -1415,13 +1426,13 @@ class RubiksCube(object):
                 # end of the row
                 if square_index % self.size == 0:
                     rows[row_index].append(
-                        "\033[%dm%s\033[0m%s "
+                        "\033[%sm%s\033[0m%s "
                         % (color, square_state, " (%4d) " % square_index if print_positions else "")
                     )
                     row_index += 1
                 else:
                     rows[row_index].append(
-                        "\033[%dm%s\033[0m%s"
+                        "\033[%sm%s\033[0m%s"
                         % (color, square_state, " (%4d) " % square_index if print_positions else "")
                     )
             else:
@@ -4661,6 +4672,14 @@ class RubiksCube(object):
                         url += r"""%2F%2F""" + x.replace("COMMENT", "") + "%0A%0A"
             else:
                 url += x + "_"
+
+        if include_comments:
+            last_comment = max(
+                (i for i, x in enumerate(self.solution_with_markers) if x.startswith("COMMENT")), default=-1
+            )
+            final_steps_len = self.get_solution_len_minus_rotates(self.solution_with_markers[last_comment + 1 :])
+            if final_steps_len:
+                url += r"""%2F%2F""" + f"_({final_steps_len}_steps)"
 
         url += "&type=alg"
         url += "&title=dwalton76"

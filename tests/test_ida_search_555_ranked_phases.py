@@ -1,5 +1,6 @@
 # standard libraries
 import math
+import os
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from rubikscubennnsolver.RubiksCube555 import (
     RubiksCube555,
     UFBD_t_centers_555,
     UFBD_x_centers_555,
+    moves_555,
     solved_555,
     t_centers_without_middles_555,
     x_centers_without_middles_555,
@@ -24,6 +26,7 @@ from rubikscubennnsolver.LookupTable import NoIDASolution
 from rubikscubennnsolver.swaps import swaps_555
 
 ROOT = Path(__file__).resolve().parents[1]
+CENTERS = Path(os.environ.get("CENTERS_STAGE_BINARY", ROOT / "ida_search_555_centers_stage"))
 PHASE1 = ROOT / "ida_search_555_phase1"
 PHASE2 = ROOT / "ida_search_555_phase2"
 PHASE3 = ROOT / "ida_search_555_phase3"
@@ -31,6 +34,7 @@ PHASE4 = ROOT / "ida_search_555_phase4"
 PHASE5 = ROOT / "ida_search_555_phase5"
 PHASE6 = ROOT / "ida_search_555_phase6"
 PHASE1_UNIVERSE = math.comb(24, 8)
+JOINT_BYTES = (46935 * 735471 + 1) // 2
 PHASE2_UNIVERSE = math.comb(16, 8)
 PHASE5_CENTERS_UNIVERSE = 70**4
 PHASE5_COMBO_UNIVERSE = 70 * 70 * 1680 * 70
@@ -187,6 +191,24 @@ class Ranked555PythonWiringTest(unittest.TestCase):
         self.assertNotIn("--x-center-cost", command)
         self.assertEqual(solutions, [((), (None,) * 5)])
 
+    def test_centers_stage_wrapper_passes_the_joint_table(self):
+        with (
+            patch.object(cube555_module, "download_file_if_needed") as download,
+            patch.object(
+                cube555_module.subprocess,
+                "check_output",
+                return_value=b"SOLUTION (1 steps): Uw'\n",
+            ) as check_output,
+        ):
+            solutions = self.cube.lt_centers_stage.solutions_via_c()
+
+        self.assertEqual(solutions, [(("Uw'",), (None,) * 5)])
+        download.assert_called_once_with(cube555_module.PHASE12_LR_JOINT_TABLE_555)
+        command = check_output.call_args.args[0]
+        self.assertEqual(command[0], "./ida_search_555_centers_stage")
+        self.assertEqual(command[command.index("--lr-joint-cost") + 1], cube555_module.PHASE12_LR_JOINT_TABLE_555)
+        self.assertIn("--orbit0-need-even-w", command)
+
     def test_phase2_wrapper_maps_solution_back_to_ranked_root(self):
         with (
             patch.object(cube555_module, "download_file_if_needed"),
@@ -309,6 +331,78 @@ class Ranked555PythonWiringTest(unittest.TestCase):
         )
         self.assertEqual(calls, [((1, 1), None)])
         self.assertEqual(moves, ["U", "L", "B"])
+
+    def _run_consider_portfolio(self, phase6_suffixes, steps_by_moves):
+        """Run the portfolio with the 3x3x3 choice. ``steps_by_moves`` maps a reduction's moves to its 3x3x3 steps."""
+        cube = self.cube
+        calls = []
+
+        def fake_prefixes():
+            return {(1, 1): (("R",), ())}
+
+        def fake_phase6(pt_states, solution_count=None, find_extra=None, max_ida_threshold=None, **_kwargs):
+            root = tuple(pt_states[0][:2])
+            calls.append((solution_count, find_extra, max_ida_threshold))
+            return [(suffix, root) for suffix in phase6_suffixes]
+
+        with (
+            patch.object(cube555_module, "PHASE6_EXTRA_MOVES", 2),
+            patch.object(cube, "_phase3_solutions", return_value=(["UF"], [("F",)])),
+            patch.object(cube, "_phase45_prefixes", side_effect=fake_prefixes),
+            patch.object(cube, "edge_swaps_odd", return_value=False),
+            patch.object(cube, "x_plane_edges_paired", return_value=True),
+            patch.object(cube, "edges_paired", return_value=True),
+            patch.object(cube, "centers_solved", return_value=True),
+            patch.object(cube, "print_cube"),
+            patch.object(cube, "rotate_U_to_U"),
+            patch.object(cube, "rotate_F_to_F"),
+            patch.object(cube, "get_kociemba_string", side_effect=lambda _all_squares: " ".join(cube.solution)),
+            patch.object(
+                cube, "_kociemba_steps", side_effect=lambda kociemba_string: steps_by_moves[kociemba_string]
+            ) as steps_mock,
+            patch.object(cube.lt_phase6, "solutions_via_c", side_effect=fake_phase6),
+        ):
+            cube._pair_edges_from_phase3_portfolio(consider_solve_333=True)
+        moves = [step for step in cube.solution if not step.startswith("COMMENT")]
+        return calls, moves, steps_mock
+
+    def test_3x3x3_choice_keeps_a_longer_phase6_when_its_3x3x3_is_shorter(self):
+        # "R B" totals 3 + 9, "R D" totals 3 + 4, and "R B D" totals 4 + 2, so the longer "B D" wins
+        calls, moves, _steps_mock = self._run_consider_portfolio(
+            [("B",), ("D",), ("B", "D")],
+            {"R B": ["x"] * 9, "R D": ["x"] * 4, "R B D": ["x"] * 2},
+        )
+        self.assertEqual(calls, [(0, True, None)])
+        self.assertEqual(moves, ["F", "R", "B", "D"])
+
+    def test_3x3x3_choice_solves_each_distinct_3x3x3_state_once(self):
+        calls, moves, steps_mock = self._run_consider_portfolio([("B",), ("B",)], {"R B": ["x"] * 3})
+        self.assertEqual(steps_mock.call_count, 1)
+        self.assertEqual(moves, ["F", "R", "B"])
+
+    def test_3x3x3_choice_falls_back_to_the_shortest_phase6_when_kociemba_fails(self):
+        calls, moves, _steps_mock = self._run_consider_portfolio(
+            [("B",), ("D",), ("B", "D")], {"R B": None, "R D": None, "R B D": None}
+        )
+        self.assertEqual(moves, ["F", "R", "B"])
+
+    def test_reduce_333_passes_the_3x3x3_choice_to_the_portfolio(self):
+        cube = self.cube
+        with (
+            patch.object(cube, "lt_init"),
+            patch.object(cube, "centers_solved", return_value=False),
+            patch.object(cube, "rotate_U_to_U"),
+            patch.object(cube, "rotate_F_to_F"),
+            patch.object(cube, "group_centers_phase1_and_2"),
+            patch.object(cube, "_pair_edges_from_phase3_portfolio") as portfolio,
+        ):
+            cube.reduce_333(consider_solve_333=False)
+            cube.reduce_333()
+
+        self.assertEqual(
+            [call.kwargs for call in portfolio.call_args_list],
+            [{"consider_solve_333": False}, {"consider_solve_333": True}],
+        )
 
     def test_phase4_wrapper_batches_combinations(self):
         combos = (("UB", "UL", "UR", "UF"), ("DB", "DL", "DR", "DF"))
@@ -930,6 +1024,39 @@ class Ranked555Phase6Test(unittest.TestCase):
             ],
         )
 
+    def test_phase6_extra_thresholds_also_returns_longer_solutions(self):
+        solved_ranks = self.cube.lt_phase6.ranks()
+        moved = RubiksCube555(solved_555, "URFDLB")
+        with patch("rubikscubennnsolver.RubiksCube555.download_file_if_needed"):
+            moved.lt_init()
+        moved.rotate("Lw2")
+        moved_ranks = moved.lt_phase6.ranks()
+        self.assertNotEqual(moved_ranks, solved_ranks)
+        self.write_costs(solved_ranks[:1], solved_ranks[1:])
+        if moved_ranks[0] != solved_ranks[0]:
+            sparse_cost_file(self.edge_path, PHASE6_EDGE_UNIVERSE, moved_ranks[:1], encoded=2)
+        if moved_ranks[1] != solved_ranks[1]:
+            sparse_cost_file(self.center_path, PHASE6_CENTER_UNIVERSE, moved_ranks[1:], encoded=2)
+        roots_path = self.directory / "two-roots.txt"
+        roots_path.write_text(
+            f"solved,{solved_ranks[0]},{solved_ranks[1]}\n" f"moved,{moved_ranks[0]},{moved_ranks[1]}\n"
+        )
+
+        def solutions(*extra):
+            result = subprocess.run(
+                self.command(roots_path) + ["--solution-count", "0", "--find-extra", *extra],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return [line for line in result.stdout.splitlines() if line.startswith("SOLUTION ROOT")]
+
+        self.assertEqual(solutions(), ["SOLUTION ROOT solved (0 steps):"])
+        self.assertEqual(
+            solutions("--extra-thresholds", "1"),
+            ["SOLUTION ROOT solved (0 steps):", "SOLUTION ROOT moved (1 steps): Lw2"],
+        )
+
     def test_phase6_one_move_rank_transitions(self):
         high, _, low = self.cube.lt_phase6.edge_square_groups
 
@@ -974,6 +1101,72 @@ class Ranked555Phase6Test(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("SOLUTION ROOT moved (1 steps): F2", result.stdout)
+
+
+@unittest.skipUnless(CENTERS.is_file(), "ida_search_555_centers_stage was not built")
+class Ranked555CentersStageTest(unittest.TestCase):
+    """An empty joint table gives no bound, so these runs are a blind search over the full move set."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.joint = Path(self.tempdir.name) / "joint.bin"
+        sparse_cost_file(self.joint, JOINT_BYTES, [])
+        self.cube = RubiksCube555(solved_555, "URFDLB")
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def test_solved_cost_legal_moves_and_zero_solution(self):
+        result = subprocess.run(
+            [
+                str(CENTERS),
+                "--kociemba",
+                self.cube.get_kociemba_string(True),
+                "--lr-joint-cost",
+                str(self.joint),
+                "--orbit0-need-even-w",
+                "--max-ida-threshold",
+                "0",
+                "--print-ranks",
+                "--print-legal-moves",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(int(fields(result.stdout, "COST ")["COST"]), 0)
+        self.assertIn("SOLUTION (0 steps):", result.stdout)
+        legal = set(next(line for line in result.stdout.splitlines() if line.startswith("LEGAL_MOVES")).split()[1:])
+        self.assertEqual(legal, set(moves_555))
+
+    def test_uw_scramble_is_one_wide_quarter(self):
+        self.cube.rotate("Uw")
+        self.assertFalse(self.cube.centers_staged())
+
+        result = subprocess.run(
+            [
+                str(CENTERS),
+                "--kociemba",
+                self.cube.get_kociemba_string(True),
+                "--lr-joint-cost",
+                str(self.joint),
+                "--orbit0-need-odd-w",
+                "--threads",
+                "1",
+                "--print-ranks",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        solution = next(line for line in result.stdout.splitlines() if line.startswith("SOLUTION"))
+        moves = solution.split(":", 1)[1].strip().split()
+        # Uw and Uw' are the same recoloring, so either quarter stages this cube.
+        self.assertEqual(moves, ["Uw"])
+        for move in moves:
+            self.cube.rotate(move)
+        self.assertTrue(self.cube.centers_staged())
+        self.assertNotIn(0, self.cube.center_solution_leads_to_oll_parity())
 
 
 if __name__ == "__main__":

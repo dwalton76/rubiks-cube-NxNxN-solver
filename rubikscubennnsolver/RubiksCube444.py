@@ -16,9 +16,13 @@ Phase 1 - stage all centers and EO the wings
 Phase 2 - pair all 12 edges and solve all centers
     ``ida_search_444_phase2`` over the phase-2 move set, using the dense
     all-edge pairing table and the ranked all-center cost table (70^3). Combined
-    solutions that would cause PLL parity are skipped. When ``consider_solve_333``
-    is set, PLL-free reductions are scored with the 3x3x3 solver and search stops
-    once a 20-move 3x3x3 appears, or after nine reductions.
+    solutions that would cause PLL parity are skipped (``--avoid-pll``). When
+    ``consider_solve_333`` is set, every PLL-free reduction at the shortest phase-2
+    length and the next two lengths is requested (``--solution-count 0
+    --extra-thresholds 2``) and scored with the 3x3x3 solver, shortest first.
+    Reductions that reach the same 3x3x3 state are scored once. Scoring stops once an
+    18-move 3x3x3 appears, or after 200 distinct 3x3x3 states, and the lowest total
+    of phase 2 plus the 3x3x3 solve is kept.
 """
 
 # standard libraries
@@ -60,8 +64,18 @@ PHASE1_ALL_CENTERS_INDEX_444 = f"{PHASE1_ALL_CENTERS_TABLE_444}.symmetry-index.b
 PHASE1_LR_CENTERS_TABLE_444 = "lookup-tables/lookup-table-4x4x4-step14-LR-centers-stage.cost-only.bin"
 PHASE1_HIGHLOW_EDGES_TABLE_444 = "lookup-tables/lookup-table-4x4x4-step23-highlow-edges-edges.cost-only.bin"
 PHASE1_HIGHLOW_TARGET_444 = "UDDUUDDUDUDUUDUDDUUDDUUDDUDUUDUDDUUDDUUDUDDUUDDU"
-PHASE2_SOLUTIONS_TO_EVALUATE = 9
-SOLVE_333_GOOD_ENOUGH = 20
+# Phase 2 scores up to this many distinct 3x3x3 states, one per PLL-free reduction, with the 3x3x3
+# solver and keeps the lowest total. Reductions that differ only by commuting moves reach the same
+# 3x3x3, so they are scored once. On the first 40 cubes of utils/10k-444-cubes.json (same phase 1 for
+# each) the mean total was 46.35 moves with no extra lengths, 45.62 for 50 states with 2 extra lengths,
+# 45.45 for 200, and 45.42 for 1000 (or 4 extra lengths); phase 2 plus scoring took 1.05, 3.65, 5.51
+# and 5.85 s on average (worst 7.9, 13.3, 16.6 and 24.2 s).
+PHASE2_SOLUTIONS_TO_EVALUATE = 200
+# After the shortest phase-2 length, also stream the reductions of this many longer lengths (a longer
+# phase 2 can reach a 3x3x3 that kociemba solves in fewer moves). 0 scores only the shortest length.
+PHASE2_EXTRA_LENGTHS = 2
+# Stop scoring as soon as the 3x3x3 solve is this many moves or fewer.
+SOLVE_333_GOOD_ENOUGH = 18
 
 centers_444: Tuple[int] = (
     6, 7, 10, 11,  # Upper
@@ -317,8 +331,6 @@ class RubiksCube444(RubiksCube):
             PHASE1_LR_CENTERS_TABLE_444,
             "--wing-cost",
             PHASE1_HIGHLOW_EDGES_TABLE_444,
-            "--max-ida-threshold",
-            "20",
         ]
         if multiplier:
             cmd.extend(("--multiplier", str(multiplier)))
@@ -357,7 +369,7 @@ class RubiksCube444(RubiksCube):
         self.highlow_edges_print()
         self.print_cube_add_comment("centers staged, edges EOed into high/low groups", tmp_solution_len)
 
-    def phase2(self, consider_solve_333: bool, max_ida_threshold: int = 20) -> None:
+    def phase2(self, consider_solve_333: bool) -> None:
         """Pair all 12 edges and solve the centers with ``ida_search_444_phase2``."""
         original_state = self.state[:]
         original_solution = self.solution[:]
@@ -365,6 +377,7 @@ class RubiksCube444(RubiksCube):
         chosen = None
         best_total = None
         scored = 0
+        scored_states = set()
 
         download_file_if_needed(ALL_EDGES_PAIRED_TABLE_444)
         download_file_if_needed(PHASE2_CENTERS_TABLE_444)
@@ -376,13 +389,13 @@ class RubiksCube444(RubiksCube):
             ALL_EDGES_PAIRED_TABLE_444,
             "--center-cost",
             PHASE2_CENTERS_TABLE_444,
-            "--max-ida-threshold",
-            str(max_ida_threshold),
+            "--avoid-pll",
         ]
         if consider_solve_333:
-            cmd.extend(("--solution-count", "1000000"))
-        else:
-            cmd.append("--avoid-pll")
+            # every PLL-free reduction at the shortest phase-2 length
+            cmd.extend(("--solution-count", "0"))
+            if PHASE2_EXTRA_LENGTHS:
+                cmd.extend(("--extra-thresholds", str(PHASE2_EXTRA_LENGTHS)))
         logger.info("%s: solving via C\n%s", self.__class__.__name__, " ".join(cmd))
         lines = []
         with subprocess.Popen(
@@ -413,9 +426,16 @@ class RubiksCube444(RubiksCube):
                     proc.terminate()
                     proc.wait()
                     break
+                # Reductions that differ only by commuting moves reach the same 3x3x3 and kociemba would
+                # return the same answer, so each distinct 3x3x3 is scored once and counts once.
+                reduced_333 = self.get_kociemba_string(False)
+                if reduced_333 in scored_states:
+                    continue
+                scored_states.add(reduced_333)
                 tmp_solution_len = len(self.solution)
                 self.solve_333(log_cube=False)
-                length_333 = len(self.solution[tmp_solution_len:]) - 1
+                # log_cube=False adds no comment step, so every step after the reduction is a 3x3x3 move
+                length_333 = len(self.solution[tmp_solution_len:])
                 total = len(solution) + length_333
                 desc = f"phase 2 is {len(solution)} steps, solve 333 in {length_333} steps, total {total}"
                 if best_total is None or total < best_total:

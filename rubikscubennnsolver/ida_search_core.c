@@ -1,9 +1,10 @@
-
+#define _GNU_SOURCE
 #include "ida_search_core.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,31 +111,32 @@ unsigned long hex_to_int(char value) {
 unsigned long max(unsigned long a, unsigned long b) { return (a > b ? a : b); }
 
 static void print_cube_sticker(char sticker) {
-    int color = 0;
+    const char *color = NULL;
 
+    /* The 16 basic ANSI colors have no orange and 90 is gray, so L and D use 256-color codes. */
     switch (sticker) {
         case 'U':
-            color = 97;  // white
+            color = "97";  // white
             break;
         case 'L':
-            color = 90;  // orange
+            color = "38;5;208";  // orange
             break;
         case 'F':
-            color = 92;  // green
+            color = "92";  // green
             break;
         case 'R':
-            color = 91;  // red
+            color = "91";  // red
             break;
         case 'B':
-            color = 94;  // blue
+            color = "94";  // blue
             break;
         case 'D':
-            color = 93;  // yellow
+            color = "38;5;226";  // yellow
             break;
     }
 
     if (color) {
-        printf("\033[%dm%c\033[0m ", color, sticker);
+        printf("\033[%sm%c\033[0m ", color, sticker);
     } else {
         printf("%c ", sticker);
     }
@@ -1566,7 +1568,7 @@ uint64_t ida_combination_rank_pair(
     return rank;
 }
 
-struct mapped_cost_file ida_map_cost_file(const char *filename, uint64_t expected_size)
+static struct mapped_cost_file map_cost_file(const char *filename, uint64_t expected_size, int populate)
 {
     struct mapped_cost_file result = {-1, NULL, 0};
     struct stat file_stat;
@@ -1592,7 +1594,7 @@ struct mapped_cost_file ida_map_cost_file(const char *filename, uint64_t expecte
         exit(1);
     }
 #ifdef MAP_POPULATE
-    if ((uint64_t)file_stat.st_blocks * 512 >= expected_size) {
+    if (populate && (uint64_t)file_stat.st_blocks * 512 >= expected_size) {
         mmap_flags |= MAP_POPULATE;
     }
 #endif
@@ -1602,6 +1604,94 @@ struct mapped_cost_file ida_map_cost_file(const char *filename, uint64_t expecte
         fprintf(stderr, "ERROR: could not mmap %s: %s\n", filename, strerror(errno));
         exit(1);
     }
+    return result;
+}
+
+struct mapped_cost_file ida_map_cost_file(const char *filename, uint64_t expected_size)
+{
+    return map_cost_file(filename, expected_size, 1);
+}
+
+#define WARM_CHUNK_BYTES ((size_t)8 << 20)
+
+/*
+ * Random 4 KB faults on an uncached multi-GB table run the search several times slower than a
+ * sequential read of the file, so read every run of pages that is not already in the page cache.
+ * Holes in a sparse file fault in the zero page without disk I/O, so chunks with no data are skipped.
+ */
+static void warm_page_cache(const struct mapped_cost_file *mapped, const char *filename)
+{
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char resident[WARM_CHUNK_BYTES / 4096];
+    unsigned char *buffer = NULL;
+    size_t warmed = 0;
+    struct timeval start, end;
+
+    if (page_size == 0 || WARM_CHUNK_BYTES / page_size > sizeof(resident)) {
+        return;
+    }
+    gettimeofday(&start, NULL);
+    for (size_t offset = 0; offset < mapped->size; offset += WARM_CHUNK_BYTES) {
+        size_t length = mapped->size - offset < WARM_CHUNK_BYTES ? mapped->size - offset : WARM_CHUNK_BYTES;
+        size_t pages = (length + page_size - 1) / page_size;
+#ifdef SEEK_DATA
+        off_t data = lseek(mapped->fd, (off_t)offset, SEEK_DATA);
+
+        if (data < 0 && errno == ENXIO) {
+            break;
+        }
+        if (data >= 0 && (size_t)data >= offset + length) {
+            offset = ((size_t)data / WARM_CHUNK_BYTES - 1) * WARM_CHUNK_BYTES;
+            continue;
+        }
+#endif
+
+        if (mincore(mapped->costs + offset, length, resident) != 0) {
+            memset(resident, 0, pages);
+        }
+        for (size_t page = 0; page < pages;) {
+            size_t first = page, run_start, run_length;
+
+            if (resident[page] & 1) {
+                page++;
+                continue;
+            }
+            while (page < pages && !(resident[page] & 1)) {
+                page++;
+            }
+            run_start = offset + first * page_size;
+            run_length = (page == pages ? offset + length : offset + page * page_size) - run_start;
+            if (!buffer && !(buffer = malloc(WARM_CHUNK_BYTES))) {
+                return;
+            }
+            for (size_t done = 0; done < run_length;) {
+                ssize_t got = pread(mapped->fd, buffer, run_length - done, (off_t)(run_start + done));
+
+                if (got <= 0) {
+                    break;
+                }
+                done += (size_t)got;
+            }
+            warmed += run_length;
+        }
+    }
+    free(buffer);
+    if (warmed) {
+        gettimeofday(&end, NULL);
+        LOG("read %.1f MB of %s into the page cache in %.3fs\n",
+            (double)warmed / 1e6,
+            filename,
+            (double)(end.tv_sec - start.tv_sec) + (double)(end.tv_usec - start.tv_usec) / 1e6);
+    }
+}
+
+/* For multi-GB tables read at random: populating every page up front can cost more than a short search. */
+struct mapped_cost_file ida_map_cost_file_random(const char *filename, uint64_t expected_size)
+{
+    struct mapped_cost_file result = map_cost_file(filename, expected_size, 0);
+
+    warm_page_cache(&result, filename);
+    madvise(result.costs, result.size, MADV_RANDOM);
     return result;
 }
 
@@ -1726,6 +1816,72 @@ void map_symmetry_index(
     index->low = (const uint64_t *)(index->mapping + sizeof(*index->header));
     index->high = index->low + index->header->low_word_count;
     index->zero_samples = (const uint32_t *)(index->high + index->header->high_word_count);
+}
+
+#define IDA_MAX_TASK_THREADS 64
+
+unsigned int ida_thread_count(unsigned int requested)
+{
+    if (!requested) {
+        long online = sysconf(_SC_NPROCESSORS_ONLN);
+        requested = online > 1 ? (unsigned int)online : 1;
+    }
+    return requested > IDA_MAX_TASK_THREADS ? IDA_MAX_TASK_THREADS : requested;
+}
+
+static void stop_tasks_from(struct ida_ordered_tasks *tasks, size_t task)
+{
+    size_t current = __atomic_load_n(&tasks->stop_from, __ATOMIC_RELAXED);
+
+    while (task < current &&
+            !__atomic_compare_exchange_n(&tasks->stop_from, &current, task, 1,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+void ida_stop_tasks_after(struct ida_ordered_tasks *tasks, size_t task)
+{
+    stop_tasks_from(tasks, task + 1);
+}
+
+void ida_stop_all_tasks(struct ida_ordered_tasks *tasks)
+{
+    stop_tasks_from(tasks, 0);
+}
+
+static void *ordered_task_worker(void *argument)
+{
+    struct ida_ordered_tasks *tasks = argument;
+
+    for (;;) {
+        size_t task = __atomic_fetch_add(&tasks->next_task, 1, __ATOMIC_RELAXED);
+
+        if (task >= tasks->task_count || ida_task_abandoned(tasks, task)) {
+            return NULL;
+        }
+        tasks->run(tasks, task);
+    }
+}
+
+void ida_run_ordered_tasks(struct ida_ordered_tasks *tasks, unsigned int thread_count)
+{
+    pthread_t threads[IDA_MAX_TASK_THREADS];
+    unsigned int started = 0;
+
+    tasks->next_task = 0;
+    tasks->stop_from = SIZE_MAX;
+    thread_count = ida_thread_count(thread_count);
+    if (thread_count > tasks->task_count) {
+        thread_count = (unsigned int)tasks->task_count;
+    }
+    while (started + 1 < thread_count &&
+            pthread_create(&threads[started], NULL, ordered_task_worker, tasks) == 0) {
+        started++;
+    }
+    ordered_task_worker(tasks);
+    for (unsigned int index = 0; index < started; index++) {
+        pthread_join(threads[index], NULL);
+    }
 }
 
 void unmap_symmetry_index(struct symmetry_index *index)
